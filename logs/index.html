@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Как снять лог coorlay</title>
+<meta name="description" content="Короткая инструкция со скриншотами: включить подробный журнал coorlay, повторить сбой и сохранить логи. A short illustrated guide to saving coorlay logs.">
+<meta name="theme-color" content="#0b0d12">
+<link rel="icon" type="image/png" href="../img/icon.png">
+<style>
+  :root {
+    --bg: #0b0d12;
+    --bg-raised: #141821;
+    --bg-card: #181d27;
+    --line: #262c39;
+    --text: #e9ecf2;
+    --muted: #9aa3b2;
+    --red: #e3262f;
+    --red-soft: #ff4a52;
+    --warn-bg: #2a1d0d;
+    --warn-line: #6b4a17;
+    --warn-text: #f3d9a8;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--red-soft); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { font: 0.9em ui-monospace, SFMono-Regular, Consolas, monospace; background: var(--bg-raised); padding: 1px 6px; border-radius: 6px; overflow-wrap: anywhere; }
+
+  html[data-lang="ru"] [lang="en"], html[data-lang="en"] [lang="ru"] { display: none !important; }
+
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
+
+  header.top {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(11, 13, 18, 0.85);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 56px; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; font-size: 18px; }
+  .brand img { width: 30px; height: 30px; border-radius: 7px; }
+  .brand:hover { text-decoration: none; }
+  .langs { display: flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+  .langs button {
+    background: none; border: 0; color: var(--muted); font: inherit; font-size: 14px;
+    padding: 4px 12px; cursor: pointer;
+  }
+  .langs button[aria-pressed="true"] { background: var(--red); color: #fff; }
+
+  .hero { text-align: center; padding: 56px 0 32px; }
+  .logo { font-size: clamp(56px, 12vw, 96px); font-weight: 800; letter-spacing: -0.03em; line-height: 1; margin: 0; }
+  .logo span { color: var(--red); }
+  .tagline { font-size: clamp(18px, 3vw, 22px); color: var(--muted); max-width: 720px; margin: 18px auto 12px; }
+  .compat-summary { font-size: 15px; margin: 0 auto 24px; }
+  .compat-summary a { text-decoration: underline; text-underline-offset: 3px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 13px 22px; border-radius: 12px; font-weight: 600; font-size: 16px;
+    border: 1px solid var(--line); color: var(--text); background: var(--bg-raised);
+  }
+  .btn:hover { text-decoration: none; border-color: #3a4252; }
+  .btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
+  .btn.primary:hover { background: var(--red-soft); border-color: var(--red-soft); }
+  .btn svg { width: 20px; height: 20px; flex: none; }
+  .btn .ver { font-weight: 500; opacity: 0.8; }
+  .meta { color: var(--muted); font-size: 14px; margin-top: 14px; }
+
+  .shot { margin: 36px auto 0; max-width: 1080px; }
+  .shot img {
+    display: block; width: 100%; height: auto; aspect-ratio: 3 / 1;
+    border-radius: var(--radius); border: 1px solid var(--line);
+    box-shadow: 0 30px 80px rgba(227, 38, 47, 0.12), 0 10px 30px rgba(0, 0, 0, 0.6);
+  }
+  .shot figcaption { color: var(--muted); font-size: 14px; text-align: center; margin-top: 10px; }
+
+  section { padding: 44px 0 8px; }
+  h2 { font-size: 26px; margin: 0 0 18px; letter-spacing: -0.01em; }
+  h3 { font-size: 17px; margin: 0 0 6px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card { background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+  .card p { margin: 0; color: var(--muted); }
+  .card .ico { width: 34px; height: 34px; border-radius: 9px; background: rgba(227, 38, 47, 0.14); color: var(--red-soft); display: grid; place-items: center; margin-bottom: 12px; }
+  .card .ico svg { width: 20px; height: 20px; }
+
+  table { width: 100%; border-collapse: collapse; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  th, td { text-align: left; padding: 11px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child th, tr:last-child td { border-bottom: 0; }
+  th { color: var(--muted); font-weight: 500; width: 34%; }
+  .note { color: var(--muted); font-size: 15px; margin-top: 12px; }
+  #device { scroll-margin-top: 60px; }
+  #device th { width: 16%; color: var(--text); font-weight: 700; }
+
+  ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 0; display: grid; gap: 12px; }
+  ol.steps li { counter-increment: s; position: relative; padding: 16px 18px 16px 62px; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--radius); }
+  ol.steps li::before {
+    content: counter(s); position: absolute; left: 18px; top: 15px;
+    width: 30px; height: 30px; border-radius: 50%; background: var(--red); color: #fff;
+    display: grid; place-items: center; font-weight: 700; font-size: 15px;
+  }
+
+  .fix { margin-top: 14px; }
+  .fix p { margin: 0 0 14px; }
+
+  .warn { background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-text); border-radius: var(--radius); padding: 18px 20px; }
+  .warn h3 { color: #ffd58a; }
+  .warn p { margin: 6px 0 0; }
+  .upgrade { margin-bottom: 14px; }
+
+  footer { border-top: 1px solid var(--line); margin-top: 56px; padding: 28px 0 40px; color: var(--muted); font-size: 14px; }
+  footer p { margin: 6px 0; }
+
+  @media (max-width: 600px) {
+    .hero { padding-top: 40px; }
+    th { width: 42%; }
+    th, td { padding: 10px 12px; }
+    .btn { width: 100%; justify-content: center; }
+  }
+
+  .guide { padding-top: 32px; }
+  .guide h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.2; margin: 0 0 12px; }
+  .guide .intro { margin: 0; }
+  .guide > div > .note { margin-bottom: 24px; }
+  .guide h2 { font-size: 20px; line-height: 1.4; margin: 0; }
+  .guide p { margin: 12px 0 0; }
+  .guide-shot { margin: 16px 0; }
+  .guide-shot a { display: block; border-radius: 8px; }
+  .guide-shot img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .guide-shot a:focus-visible, .langs button:focus-visible { outline: 3px solid var(--red-soft); outline-offset: 4px; }
+  .guide-footer { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+  @media (max-width: 600px) {
+    .guide { padding-top: 24px; }
+    .guide h2 { font-size: 18px; }
+    .guide ol.steps li { padding: 16px; }
+    .guide ol.steps li::before { top: 15px; left: 16px; }
+    .guide ol.steps li h2 { padding-left: 42px; min-height: 30px; }
+  }
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" data-home href="../"><img src="../img/icon.png" alt="" width="30" height="30">coorlay</a>
+  <div class="langs" role="group" aria-label="Language"><button type="button" data-set-lang="ru" aria-pressed="true">RU</button><button type="button" data-set-lang="en" aria-pressed="false">EN</button></div>
+</div></header>
+<main class="wrap guide"><div lang="ru"><h1>Как снять лог coorlay</h1><p class="intro">Для coorlay 1.0.4. Делайте на стоянке.</p><p class="note">Нажмите на картинку, чтобы увеличить.</p><ol class="steps"><li><h2>Откройте «Настройки» → «Диагностика».</h2><figure class="guide-shot"><a href="img/01-settings.png" target="_blank" rel="noopener"><img src="img/01-settings.png" width="1920" height="640" alt="Нажмите «Диагностика» — карточку справа снизу"></a></figure></li>
+<li><h2>Включите «Подробный журнал» и повторите проблему.</h2><figure class="guide-shot"><a href="img/02-diagnostics.png" target="_blank" rel="noopener"><img src="img/02-diagnostics.png" width="1920" height="640" alt="Подробный журнал включён: синий переключатель справа" loading="lazy"></a></figure><p><strong>Заново подключите iPhone</strong> по USB или без провода — настройка действует со следующего подключения. Дождитесь ошибки или зависания и запомните время.</p></li>
+<li><h2>Сразу сохраните лог.</h2><p>Вернитесь в <strong>«Настройки» → «Диагностика»</strong>. Нажмите <strong>«Сохранить лог на флешку»</strong> — среднюю кнопку сверху на предыдущей картинке.</p><p>Выберите свою флешку → папку → <strong>«Сохранить сюда»</strong> справа сверху.</p><figure class="guide-shot"><a href="img/03-save-here.png" target="_blank" rel="noopener"><img src="img/03-save-here.png" width="1920" height="640" alt="Нажмите «Сохранить сюда» справа сверху" loading="lazy"></a></figure><p>На картинке выбрана внутренняя память. У флешки будет другой путь, обычно с <code>usb</code> или <code>udisk</code>.</p><p><strong>Дождитесь «Лог сохранён». До этого флешку не вынимайте.</strong></p></li>
+<li><h2>Отправьте файлы и выключите подробный журнал.</h2><p>Отправьте <strong>все созданные файлы <code>coorlay-…txt</code></strong>, включая <code>…-kc2log-…txt</code>, если они появились. Можно одним ZIP-архивом.</p><p>Допишите: <strong>что случилось и во сколько; USB или Wi-Fi; версии coorlay и ПО магнитолы; модель iPhone и iOS.</strong> Затем выключите «Подробный журнал».</p></li></ol></div>
+<div lang="en"><h1>How to save coorlay logs</h1><p class="intro">For coorlay 1.0.4. Do this while parked.</p><p class="note">Click a picture to enlarge it.</p><ol class="steps"><li><h2>Open Settings → Diagnostics.</h2><figure class="guide-shot"><a href="img/01-settings-en.png" target="_blank" rel="noopener"><img src="img/01-settings-en.png" width="1920" height="640" alt="Select Diagnostics — the card at the bottom right"></a></figure></li>
+<li><h2>Turn on Detailed journal and reproduce the problem.</h2><figure class="guide-shot"><a href="img/02-diagnostics-en.png" target="_blank" rel="noopener"><img src="img/02-diagnostics-en.png" width="1920" height="640" alt="Detailed journal is on: the blue switch on the right" loading="lazy"></a></figure><p><strong>Reconnect your iPhone</strong> over USB or wirelessly — this setting applies from the next connection. Wait for the error or freeze and note the time.</p></li>
+<li><h2>Save the log right away.</h2><p>Go back to <strong>Settings → Diagnostics</strong>. Tap <strong>Save log to USB stick</strong> — the middle button near the top in the previous picture.</p><p>Select your USB stick → a folder → <strong>Save here</strong> at the top right.</p><figure class="guide-shot"><a href="img/03-save-here-en.png" target="_blank" rel="noopener"><img src="img/03-save-here-en.png" width="1920" height="640" alt="Tap Save here at the top right" loading="lazy"></a></figure><p>The picture shows internal storage. Your USB stick will have a different path, usually containing <code>usb</code> or <code>udisk</code>.</p><p><strong>Wait for “Log saved”. Do not remove the USB stick before that.</strong></p></li>
+<li><h2>Send the files and turn off Detailed journal.</h2><p>Send <strong>all the created <code>coorlay-…txt</code> files</strong>, including any <code>…-kc2log-…txt</code> files. You can put them in one ZIP archive.</p><p>Include: <strong>what happened and when; USB or Wi-Fi; coorlay and head unit software versions; iPhone model and iOS version.</strong> Then turn off <strong>Detailed journal</strong>.</p></li></ol></div></main>
+<footer><div class="wrap guide-footer">
+  <a data-home href="../"><span lang="ru">← На главную</span><span lang="en">← Back to coorlay</span></a>
+  <a lang="ru" href="https://github.com/otnep/coorlay/blob/main/docs/logs/README.md">Открыть Markdown на GitHub</a>
+  <a lang="en" href="https://github.com/otnep/coorlay/blob/main/docs/logs/README.en.md">Open Markdown on GitHub</a>
+</div></footer>
+<script>
+(function () {
+  var root = document.documentElement;
+  var titles = {ru: 'Как снять лог coorlay', en: 'How to save coorlay logs'};
+  function setLang(lang, remember) {
+    root.setAttribute('data-lang', lang);
+    root.setAttribute('lang', lang);
+    document.title = titles[lang];
+    document.querySelectorAll('[data-set-lang]').forEach(function (button) {
+      button.setAttribute('aria-pressed', String(button.getAttribute('data-set-lang') === lang));
+    });
+    document.querySelectorAll('[data-home]').forEach(function (link) { link.href = '../?lang=' + lang; });
+    if (remember) {
+      try { localStorage.setItem('coorlay-lang', lang); } catch (e) {}
+      var url = new URL(window.location.href); url.searchParams.set('lang', lang);
+      history.replaceState(null, '', url.href);
+    }
+  }
+  var requested = new URLSearchParams(window.location.search).get('lang');
+  var saved = null;
+  try { saved = localStorage.getItem('coorlay-lang'); } catch (e) {}
+  var browser = (navigator.language || '').toLowerCase().indexOf('ru') === 0 ? 'ru' : 'en';
+  setLang(requested === 'ru' || requested === 'en' ? requested : saved === 'ru' || saved === 'en' ? saved : browser, false);
+  document.querySelector('.langs').addEventListener('click', function (event) {
+    var lang = event.target.getAttribute('data-set-lang');
+    if (lang === 'ru' || lang === 'en') setLang(lang, true);
+  });
+})();
+</script>
+</body>
+</html>

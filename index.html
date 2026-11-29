@@ -233,7 +233,7 @@
       <div class="card">
         <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/></svg></div>
         <h3><span lang="ru">Диагностика</span><span lang="en">Diagnostics</span></h3>
-        <p><span lang="ru">Если подключение срывается, сохраните журнал на флешку и приложите его к <a href="https://github.com/otnep/coorlay/issues">сообщению о проблеме</a>.</span><span lang="en">If a connection fails, save the log to a USB stick and attach it to an <a href="https://github.com/otnep/coorlay/issues">issue report</a>.</span></p>
+        <p><span lang="ru">Если подключение срывается, сохраните журнал на флешку и приложите его к <a href="https://github.com/otnep/coorlay/issues">сообщению о проблеме</a>. <a href="logs/?lang=ru">Как снять лог — инструкция с картинками</a>.</span><span lang="en">If a connection fails, save the log to a USB stick and attach it to an <a href="https://github.com/otnep/coorlay/issues">issue report</a>. <a href="logs/?lang=en">How to save logs — illustrated guide</a>.</span></p>
       </div>
     </div>
   </section>
@@ -316,13 +316,16 @@
     }
     if (remember) {
       try { localStorage.setItem('coorlay-lang', lang); } catch (e) {}
+      var url = new URL(window.location.href); url.searchParams.set('lang', lang);
+      history.replaceState(null, '', url.href);
     }
   }
 
   var saved = null;
   try { saved = localStorage.getItem('coorlay-lang'); } catch (e) {}
+  var requested = new URLSearchParams(window.location.search).get('lang');
   var browser = (navigator.language || '').toLowerCase().indexOf('ru') === 0 ? 'ru' : 'en';
-  setLang(saved === 'ru' || saved === 'en' ? saved : browser, false);
+  setLang(requested === 'ru' || requested === 'en' ? requested : saved === 'ru' || saved === 'en' ? saved : browser, false);
 
   document.querySelector('.langs').addEventListener('click', function (event) {
     var lang = event.target.getAttribute && event.target.getAttribute('data-set-lang');
