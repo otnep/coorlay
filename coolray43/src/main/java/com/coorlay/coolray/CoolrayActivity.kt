@@ -91,9 +91,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 // itself when A2DP comes up. Without a MODE press that is not the driver's choice: CarPlay stays.
                 if (source == "audio_bt" && controller != null && videoActive && !driverChoseSource()) {
                     log("OEM Bluetooth music came up without MODE; CarPlay keeps the screen and sound", display = false)
-                    if (carPlayCall() != null) log("CALL: Bluetooth source left alone during the call", display = false)
+                    if (nativeBluetoothCallActive() || carPlayCall() != null) log("CALL: Bluetooth source left alone during the call", display = false)
                     else if (spuriousTakeoverAllowed()) {
-                        sink?.resumeMusic("Bluetooth music without MODE")
                         returnToCarPlay(tr("Bluetooth-музыка без MODE", "Bluetooth music without MODE"), bringToFront = true)
                     }
                     return
@@ -109,6 +108,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             } else if (intent?.action == OEM_CALL_STATE) {
                 // With the stock Bluetooth kept, this shows whether a call runs on the head unit's phone (HFP) or in CarPlay.
                 oemCallState = intent.getIntExtra("callstate", -1)
+                updateNativeCallState()
                 log("OEM call state=$oemCallState carPlay=${controller != null && videoActive} " +
                     "audio: ${oemAudioState()}", display = false)
             } else if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
@@ -146,6 +146,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var home: CoorlayHomeView
     private lateinit var sessionBar: LinearLayout
     /** The coorlay home screen is shown over a running CarPlay session («Назад»). */
+    private val experimentalFullscreen by lazy { ExperimentalFullscreen(this, { log(it) }, { showAppMenu() }) }
     private var menuOverCarPlay = false
     private var sessionWireless = false
     /** A [LegacySoftAp.stop] is queued on the hotspot worker; the next wireless start must turn the network on again. */
@@ -246,7 +247,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         screen.setOnTouchListener { view, event -> sendTouch(view, event); true }
         root.addView(screen, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         home = CoorlayHomeView(this, listOf(
-            { connect(true) }, { connect(false) }, { screens.settingsMenu() }, ::exitPressed
+            { connect(true) }, { connect(false) }, { screens.settingsMenu() }, { if (controller != null && videoActive) disconnectCarPlay() else exitPressed() }
         ))
         // Over a running CarPlay the menu must not let taps fall through to the phone's screen.
         home.isClickable = true
@@ -325,6 +326,59 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     private var callKeyReturnUntil = 0L
     /** Last com.neusoft.geely.callstatechanged value: non-zero while the stock phone has a Bluetooth (HFP) call. */
     @Volatile private var oemCallState = 0
+    @Volatile private var sessionNativeBluetoothCalls = false
+    private val connectionCallMode = ConnectionCallMode()
+    private var callModePicker: CoorlayPanel? = null
+    private var nativeCallWasActive = false
+
+    private fun nativeBluetoothCallActive(): Boolean =
+        sessionNativeBluetoothCalls && (oemCallState == 1 || controller?.callPhase() != null)
+
+    private fun updateNativeCallState() {
+        val active = nativeBluetoothCallActive()
+        sink?.setNativeCallActive(active)
+        val ended = nativeCallWasActive && !active
+        nativeCallWasActive = active
+        if (ended) scheduleBluetoothMusicReturn("Bluetooth call ended")
+    }
+
+    private fun scheduleBluetoothMusicReturn(reason: String) {
+        val run = generation
+        handler.postDelayed({
+            if (!destroyed && generation == run && sessionNativeBluetoothCalls && videoActive &&
+                !nativeBluetoothCallActive() && !driverChoseSource() && spuriousTakeoverAllowed()) {
+                returnToCarPlay(reason, bringToFront = false)
+            }
+        }, 700L)
+    }
+
+    private fun askCallMode(wireless: Boolean, recoveringUsb: Boolean) {
+        if (callModePicker != null || destroyed) return
+        val run = generation
+        val panel = CoorlayPanel(this, tr("Режим подключения", "Connection mode"))
+        callModePicker = panel
+        panel.message(tr("Выберите режим на эту поездку. При восстановлении связи выбор сохраняется.",
+            "Choose a mode for this connection. Reconnecting after a brief interruption keeps your choice."))
+        fun choose(bluetooth: Boolean) {
+            callModePicker = null
+            if (destroyed || generation != run) return
+            connectionCallMode.choose(bluetooth)
+            prefs.edit().putBoolean("nativeBluetoothCalls", bluetooth).apply()
+            log("BT-CALL selected by driver=$bluetooth", display = false)
+            startSession(wireless, recoveringUsb)
+        }
+        panel.action(tr("Обычный CarPlay", "Standard CarPlay"), primary = true) { choose(false) }
+        panel.action(tr("Звонки Bluetooth", "Bluetooth calls")) { choose(true) }
+        panel.backTo {
+            callModePicker = null
+            stopAuto("call mode cancelled")
+            endWirelessFlow(); endUsbFlow()
+            stopSession(releaseHotspot = true)
+        }
+        bringToFront()
+        panel.show()
+    }
+
     /**
      * The wheel's phone key during a CarPlay call: a short press answers a ringing call and ends any other.
      * The stock Bluetooth phone gets the key as well; with no HFP call of its own it opens its screen over
@@ -335,7 +389,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         val short = wheelKeys.shortPress(OemHardKeys.KEY_CALL, action)
         val active = controller
         val phase = active?.callPhase()
-        val carPlayCall = active != null && videoActive && phase != null && oemCallState == 0
+        val carPlayCall = !sessionNativeBluetoothCalls && active != null && videoActive && phase != null && oemCallState == 0
         // The stock phone opens its screen on the release 60-100 ms before coorlay sees it (KC2Log, 2026-10-21), so
         // the return to coorlay is armed on the press; a long press is the firmware's and disarms it. The stock
         // screen showed for 0.6-0.8 s while only the checks below brought coorlay back (1.0.3-4-debug on the unit).
@@ -389,6 +443,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     /** Always fitted to the screen at full load: the resolution switches were removed (agreed 2026-10-13). */
     private fun displaySelection(): CarPlayResolution.Selection {
+        if (prefs.getBoolean("experimentalFullscreen", false)) return CarPlayResolution.select(1920, 720)
         val fallback = android.graphics.Point()
         windowManager.defaultDisplay.getSize(fallback)
         val width = content.width.takeIf { it > 0 } ?: fallback.x
@@ -398,13 +453,15 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     private fun updateVideoBounds(width: Int = content.width, height: Int = content.height) {
         if (width <= 0 || height <= 0) return
         val video = sessionCanvas ?: displaySelection().video
-        val fitted = CarPlayResolution.fit(CarPlayResolution.Size(width, height), video)
+        val fitted = if (prefs.getBoolean("experimentalFullscreen", false)) CarPlayResolution.Size(width, height)
+            else CarPlayResolution.fit(CarPlayResolution.Size(width, height), video)
         val params = screen.layoutParams as FrameLayout.LayoutParams
         if (params.width != fitted.width || params.height != fitted.height) {
             params.width = fitted.width; params.height = fitted.height; screen.layoutParams = params
         }
     }
     private fun connect(wireless: Boolean, manual: Boolean = true) {
+        if (callModePicker != null) return
         // A card pressed by the driver ends the automatic attempts until coorlay starts again.
         if (manual) stopAuto("manual ${if (wireless) "wireless" else "USB"} connection")
         if (menuOverCarPlay && videoActive && controller != null) {
@@ -424,6 +481,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             log("WIRELESS press joined the running automatic attempt", display = false)
             return
         }
+        connectionCallMode.begin(manual)
         cancelUsbRecovery()
         usbRecovery.reset()
         wiredRequested = !wireless
@@ -697,7 +755,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         handler.removeCallbacks(usbNotFound)
         progress.start(tr("Подключение по USB", "USB connection"),
             listOf(tr("iPhone по USB", "iPhone over USB"), tr("Подготовка CarPlay", "Preparing CarPlay"), tr("Запуск CarPlay", "Starting CarPlay")),
-            onCancel = { endUsbFlow(); stopSession(); log(tr("Подключение отменено", "Connection cancelled")) })
+            onCancel = { endUsbFlow(); stopSession(releaseHotspot = true); log(tr("Подключение отменено", "Connection cancelled")) })
     }
 
     private fun usbStep(index: Int, now: String) { if (usbFlow) progress.step(index, now) }
@@ -721,8 +779,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             UsbFailure.START -> tr("CarPlay не запустился. Повторите; если не поможет — сохраните лог: Настройки → Диагностика.",
                 "CarPlay did not start. Try again; if that does not help, save the log: Settings → Diagnostics.")
         }
-        progress.failed(message, tr("Закрыть", "Close") to { endUsbFlow(); stopSession() },
-            tr("Повторить", "Try again") to { stopSession(); connect(false) })
+        progress.failed(message, tr("Закрыть", "Close") to { endUsbFlow(); stopSession(releaseHotspot = true) },
+            tr("Повторить", "Try again") to { stopSession(); connect(false, manual = false) })
     }
 
     /** Status lines of a USB session as the three steps; the order never goes back (Pairing comes late, as a note). */
@@ -964,19 +1022,24 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         val activeSink = sink ?: return
         if (bringToFront) bringToFront()
         if (videoActive && menuOverCarPlay) showCarPlayView()
+        if (nativeBluetoothCallActive()) {
+            log("BT-CALL native call owns audio; return deferred", display = false)
+            return
+        }
         carPlayCall()?.let { phase ->
             log("CALL: sound not returned during the call ($reason, phase=$phase): the call audio stays where the driver put it", display = false)
             return
         }
         log("AUDIO before return: ${oemAudioState()}", display = false)
-        if (activeSink.resumeMusic(reason)) {
+        val reclaimed = activeSink.resumeMusic(reason)
+        if (reclaimed || (sessionNativeBluetoothCalls && !activeSink.musicYielded)) {
             // Untaking the main audio routes the iPhone's music back over CarPlay (not the Bluetooth
             // A2DP link the OEM player opened). If no stream arrives, resume with the Play/Pause
             // toggle: the iPhone ignores the HID Play usage (0xB0) and coorlay had paused it.
             val untaken = active.changeMainAudio(take = false)
             log("CarPlay sound returned ($reason), changeModes untake=$untaken", display = false)
             handler.postDelayed({
-                if (!destroyed && controller === active && sink === activeSink && !activeSink.musicStreaming && carPlayCall() == null) {
+                if (!destroyed && !sessionNativeBluetoothCalls && controller === active && sink === activeSink && !activeSink.musicStreaming && carPlayCall() == null) {
                     val sent = active.sendMediaButton(CarPlayMediaButton.PLAY_PAUSE)
                     log("CarPlay music did not start after the return; Play/Pause sent=$sent", display = false)
                 }
@@ -1012,6 +1075,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             "focusType=$focusType musicActive=${audio.isMusicActive} carPlayYielded=${sink?.musicYielded}"
     }
     override fun onPause() {
+        experimentalFullscreen.hide()
         resumed = false
         if (pendingVpn) vpnWindowDeparted = true
         if (SystemClock.uptimeMillis() < callKeyReturnUntil) {
@@ -1029,6 +1093,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         resumed = true
+        if (videoActive && !menuOverCarPlay && prefs.getBoolean("experimentalFullscreen", false)) experimentalFullscreen.show()
         // After the USB-attach and VPN paths have had their turn; the root installer opens coorlay when it is done.
         handler.removeCallbacks(probeTick)
         handler.postDelayed(probeTick, WIFI_DIRECT_PROBE_DELAY_MS)
@@ -1092,6 +1157,10 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     private fun startSession(wireless: Boolean, recoveringUsb: Boolean = false) {
+        if (connectionCallMode.bluetooth == null) {
+            askCallMode(wireless, recoveringUsb)
+            return
+        }
         sessionWireless = wireless
         lastWirelessStatus = null
         // A USB attach intent can arrive during onCreate, before fullscreen layout.
@@ -1114,10 +1183,15 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         val run = ++generation
         // Snapshot on the UI thread once. Settings and subsequent window changes
         // must not change the negotiated canvas or touch coordinates mid-session.
+        val sessionFps = if (prefs.getBoolean("sixtyFps", false)) 60 else 30
+        val nativeBluetoothCalls = connectionCallMode.bluetooth == true
+        nativeCallWasActive = false
+        sessionNativeBluetoothCalls = nativeBluetoothCalls
+        log("BT-CALL mode=$nativeBluetoothCalls; applies to this session", display = false)
         val display = displaySelection()
         sessionCanvas = display.video
         updateVideoBounds()
-        log(display.diagnostic(), display = false)
+        log(display.diagnostic(sessionFps), display = false)
         showHome()
         log(tr("Подготовка ${if (wireless) "Wi-Fi" else "USB"} CarPlay", "Preparing ${if (wireless) "Wi-Fi" else "USB"} CarPlay"))
         handler.postDelayed({
@@ -1162,7 +1236,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 val microphone = true
                 val appName = getString(R.string.app_name)
                 val airplay = AirPlayConfig(appName, CoorlayBootstrap.deviceId(identity), mac, "220.68",
-                    AirPlayDisplayConfig(size.width, size.height, fps = 30), hevc = false, microphone = microphone,
+                    AirPlayDisplayConfig(size.width, size.height, fps = sessionFps), hevc = false, microphone = microphone,
                     manufacturer = appName, model = "Coolray Neusoft", oemLabel = "GEELY",
                     // CarPlay's "back to the car" icon; without it iOS shows a blank tile with no label.
                     icons = listOf(AirPlayIcon(256, 256, resources.openRawResource(R.raw.ic_car_home).use { it.readBytes() })),
@@ -1196,9 +1270,15 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 if (!wireless) log("USB configuration preference=${runtime.wiredUsbConfiguration ?: "auto"}; " +
                     "advertised current=${runtime.availableCurrentMilliAmps} mA", display = false)
                 val mediaSink = AndroidMediaSink(this, size.width, size.height, report = { log(it) },
+                    nativeBluetoothCalls = nativeBluetoothCalls,
+                    experimentalCallAudio = prefs.getBoolean("experimentalCallAudio", false),
+                    systemCallAec = prefs.getBoolean("systemCallAec", true),
+                    softwareAdaptiveAec = prefs.getBoolean("softwareAdaptiveAec", false),
+                    softwareCallEchoSuppression = prefs.getBoolean("softwareCallEchoSuppression", true),
                     onVideoActive = { runOnUiThread { if (generation == run && !destroyed) {
-                        if (wireless && !videoActive) handler.postDelayed({ if (generation == run && !destroyed) bluetoothOffForCarPlay(run, 1) }, BT_OFF_DELAY_MS)
+                        if (wireless && !nativeBluetoothCalls && !videoActive) handler.postDelayed({ if (generation == run && !destroyed) bluetoothOffForCarPlay(run, 1) }, BT_OFF_DELAY_MS)
                         videoActive = true
+                        if (nativeBluetoothCalls) scheduleBluetoothMusicReturn("CarPlay connected")
                         cancelUsbRecovery()
                         usbRecovery.reset()
                         // Connected: the card goes (also a «CarPlay отключён» one after USB came back by itself),
@@ -1210,6 +1290,11 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                         if (!resumed) bringToFront()
                     } } },
                     onMusicFocusLost = lost@{
+                        if (nativeBluetoothCalls) {
+                            log("BT-CALL focus loss; call=${nativeBluetoothCallActive()}", display = false)
+                            runOnUiThread { if (!destroyed && generation == run) scheduleBluetoothMusicReturn("Bluetooth player took focus") }
+                            return@lost
+                        }
                         controller?.callPhase()?.let { phase ->
                             // changeModes and Pause during a call made the iPhone reconsider the call's audio route.
                             log("CALL: audio focus lost during the call (phase=$phase, ${oemAudioState()}); " +
@@ -1229,6 +1314,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                         runOnUiThread { if (!destroyed) log("AUDIO after loss: ${oemAudioState()}", display = false) }
                     },
                     onMusicFocusRegained = { runOnUiThread { modeCycle.carPlayActive() } })
+                log("CALL-AUDIO requested communicationMode=${prefs.getBoolean("experimentalCallAudio", false)} systemAec=${prefs.getBoolean("systemCallAec", true)} nativeBluetooth=$nativeBluetoothCalls softwareAdaptiveAec=${prefs.getBoolean("softwareAdaptiveAec", false)}", display = false)
+                log("CALL-AUDIO software suppression=${prefs.getBoolean("softwareCallEchoSuppression", true)}", display = false)
                 newSink = mediaSink
                 if (screen.holder.surface.isValid) mediaSink.setSurface(screen.holder.surface)
                 val media = CarPlayMediaEngine(mediaSink, microphoneEnabled = microphone,
@@ -1323,7 +1410,11 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                     clusterMedia = media
                     receiver.nowPlayingListener = { nowPlaying -> media.update(nowPlaying) }
                 }
-                receiver.callListener = { phase -> log("CALL CarPlay phase=${phase ?: "none"}", display = false) }
+                receiver.callListener = { phase ->
+                    log("CALL CarPlay phase=${phase ?: "none"}", display = false)
+                    runOnUiThread { if (!destroyed && generation == run) updateNativeCallState() }
+                }
+                runOnUiThread { if (!destroyed && generation == run) updateNativeCallState() }
                 if (clusterNavigation != null || clusterMedia != null) {
                     runOnUiThread { handler.removeCallbacks(clusterTick); handler.postDelayed(clusterTick, 1000) }
                 }
@@ -1377,6 +1468,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
      * car to let Bluetooth go (disableBluetooth). The firmware refuses during a call: two more tries, 10 s apart.
      */
     private fun bluetoothOffForCarPlay(run: Int, attempt: Int) {
+        if (generation != run || sessionNativeBluetoothCalls) return
         if (!OemBluetoothControl.isAvailable(applicationContext)) return
         // Stored first: a crash before the restore must not leave Bluetooth off for good.
         prefs.edit().putBoolean(BT_OFF_BY_COORLAY, true).commit()
@@ -1446,12 +1538,17 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         } else if (menuOverCarPlay && videoActive) {
             showCarPlayView()
         } else if (videoActive) {
-            toggleSessionBar()
+            if (prefs.getBoolean("experimentalFullscreen", false)) showAppMenu() else toggleSessionBar()
         } else if (controller != null || pendingVpn) {
             stopSession(releaseHotspot = true); log(tr("Отключено", "Disconnected"))
         } else super.onBackPressed()
     }
+    private fun disconnectCarPlay() {
+        stopAuto("disconnect from home"); stopSession(releaseHotspot = true)
+        log(tr("CarPlay отключён", "CarPlay disconnected"))
+    }
     private fun showHome() {
+        experimentalFullscreen.hide()
         videoActive = false
         menuOverCarPlay = false
         handler.removeCallbacks(hideSessionBar)
@@ -1460,11 +1557,13 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     }
     /** CarPlay full screen; Back opens the two buttons. */
     private fun showCarPlayView() {
+        if (resumed && prefs.getBoolean("experimentalFullscreen", false)) experimentalFullscreen.show()
         menuOverCarPlay = false
         home.visibility = View.GONE; sessionBar.visibility = View.GONE
     }
     /** «Назад»: the coorlay home screen while CarPlay keeps running underneath. */
     private fun showAppMenu() {
+        experimentalFullscreen.hide()
         menuOverCarPlay = true
         handler.removeCallbacks(hideSessionBar)
         sessionBar.visibility = View.GONE
@@ -1477,7 +1576,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
      * hotspot every [AUTO_ATTEMPT_MS] while no CarPlay picture is shown. USB sessions are never interrupted.
      */
     private fun autoStep() {
-        if (!autoConnect || destroyed || videoActive || pendingVpn || wifiDirectProbe) return
+        if (!autoConnect || destroyed || videoActive || pendingVpn || wifiDirectProbe || callModePicker != null) return
         // A USB session (or its reconnect polling) keeps the phone only while an iPhone is on the USB bus.
         val usbSession = wiredRequested || (controller != null && !sessionWireless)
         if (usbSession && appleUsbPresent()) return
@@ -1507,7 +1606,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     /** Autostart with the head unit: stay behind the OEM screens until CarPlay shows a picture. */
     private fun moveToBackgroundForAutostart() {
         handler.postDelayed({
-            if (!destroyed && !videoActive) {
+            if (!destroyed && !videoActive && callModePicker == null) {
                 val moved = moveTaskToBack(true)
                 log("AUTO started with the head unit; coorlay waits in the background moved=$moved", display = false)
             }
@@ -1545,12 +1644,15 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     }
     private fun wirelessGone(reason: String) {
         log("$reason; ending the wireless session", display = false)
-        stopSession(releaseHotspot = true)
+        stopSession(releaseHotspot = true, preserveCallMode = true)
         log(tr("iPhone перестал отвечать по Wi-Fi; CarPlay отключён", "The iPhone stopped answering over Wi-Fi; CarPlay disconnected"))
         connectionLost(wireless = true)
     }
     /** [releaseHotspot]: the driver or the iPhone ended the wireless session (not a restart or retry). */
-    private fun stopSession(releaseHotspot: Boolean = false) {
+    private fun stopSession(releaseHotspot: Boolean = false, preserveCallMode: Boolean = false) {
+        callModePicker?.close(); callModePicker = null
+        connectionCallMode.stopped(releaseHotspot && !preserveCallMode)
+        nativeCallWasActive = false
         restoreBluetooth("session stopped")
         if (releaseHotspot && sessionWireless) releaseHotspot()
         wiredRequested = false
@@ -1609,6 +1711,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
     override fun onDestroy() {
+        experimentalFullscreen.hide()
         destroyed = true
         handler.removeCallbacks(autoTick); handler.removeCallbacks(probeTick)
         stopSession(); diagnosticBluetoothProbe.cancel()

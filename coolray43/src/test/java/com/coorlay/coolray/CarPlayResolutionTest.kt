@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarPlayResolutionTest {
+    @Test fun fullScreen720RetainsAllPixelsAndReportsSelectedRate() {
+        val selected = CarPlayResolution.select(1920, 720)
+        assertEquals(CarPlayResolution.Size(1920, 720), selected.video)
+        assertEquals(selected.video, CarPlayResolution.fit(selected.viewport, selected.video))
+        assertTrue(selected.diagnostic(60).endsWith("fps=60"))
+    }
+
     @Test fun factoryScreenRetainsItsWorkingCanvas() {
         assertEquals(CarPlayResolution.Size(1920, 640), CarPlayResolution.select(1920, 640).video)
     }

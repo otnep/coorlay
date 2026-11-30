@@ -52,7 +52,7 @@ class CoorlayHomeView(context: Context, actions: List<() -> Unit>) : ViewGroup(c
         val running = when (wireless) { null -> -1; true -> 0; false -> 1 }
         cards.forEachIndexed { index, card ->
             card.highlighted = index == running
-            card.title = if (index == running) tr("Вернуться\nв CarPlay", "Back to\nCarPlay") else titles[index]
+            card.title = if (index == 3 && wireless != null) tr("Отключить\nCarPlay", "Disconnect\nCarPlay") else if (index == running) tr("Вернуться\nв CarPlay", "Back to\nCarPlay") else titles[index]
         }
         subtitle = when (wireless) {
             null -> tr("Выберите способ подключения", "Choose how to connect")

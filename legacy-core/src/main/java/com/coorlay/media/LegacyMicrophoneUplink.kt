@@ -25,6 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class MicrophoneUplink(
     private val config: MicrophoneConfig,
     private val onStats: (String) -> Unit = {},
+    private val callAudio: ExperimentalCallAudio? = null,
+    private val echoSuppression: CallEchoSuppressor? = null,
+    private val systemCallAec: Boolean = true,
+    private val adaptive: SoftwareCallAec? = null,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val firstPacketLogged = AtomicBoolean(false)
@@ -34,11 +38,14 @@ internal class MicrophoneUplink(
     private var resampler: PcmResampler? = null
     private var opus: SoftwareOpusEncoder? = null
     private var frameBytes = config.frameBytes
+    private var adaptiveCapture = false
     // Capture thread only, reused for every 20 ms packet: a new cipher and six arrays per packet (two more when
     // resampling a wired PCM stream) kept Dalvik's GC busy through every CarPlay call and Siri reply.
     private val sealer = MicrophonePacketizer.PacketSealer(config.key, config.payloadType)
     private val datagram = DatagramPacket(ByteArray(0), 0, config.host, config.port)
     private var wirePcm = ByteArray(0)
+    private var callLease: Closeable? = null
+    private var echoCanceler: android.media.audiofx.AcousticEchoCanceler? = null
 
     /** Chosen capture path after a successful [start], or the failure reason otherwise. */
     @Volatile var status: String = "not started"
@@ -47,6 +54,7 @@ internal class MicrophoneUplink(
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
 
+        if (config.audioType.equals("telephony", true)) callLease = callAudio?.acquire()
         val channelMask = if (config.channels >= 2) {
             AndroidAudioFormat.CHANNEL_IN_STEREO
         } else {
@@ -58,7 +66,7 @@ internal class MicrophoneUplink(
         }
         val opusStream = config.codec == AudioCodecKind.OPUS
         val preferredSource = when (config.audioType) {
-            "telephony" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            "telephony" -> if (adaptive != null) MediaRecorder.AudioSource.MIC else MediaRecorder.AudioSource.VOICE_COMMUNICATION
             "speechrecognition" -> MediaRecorder.AudioSource.VOICE_RECOGNITION
             else -> MediaRecorder.AudioSource.MIC
         }
@@ -143,6 +151,26 @@ internal class MicrophoneUplink(
             return false
         }
 
+        onStats("CALL-AUDIO mic type=${config.audioType} source=$captureSource rate=$captureRate " +
+            "session=${nextRecorder.audioSessionId} communicationLease=${callLease != null} systemAecRequested=$systemCallAec")
+        // OEM firmware may reject MODE_IN_COMMUNICATION while still exposing capture effects.
+        // AEC belongs to the AudioRecord session; do not gate its probe on a routing lease.
+        if (systemCallAec && config.audioType.equals("telephony", true)) {
+            try {
+                val available = android.media.audiofx.AcousticEchoCanceler.isAvailable()
+                onStats("CALL-AUDIO AEC available=$available session=${nextRecorder.audioSessionId}")
+                if (available) {
+                    echoCanceler = android.media.audiofx.AcousticEchoCanceler.create(nextRecorder.audioSessionId)
+                    if (echoCanceler == null) onStats("CALL-AUDIO AEC creation returned null")
+                    val result = echoCanceler?.setEnabled(true)
+                    onStats("CALL-AUDIO AEC result=$result enabled=${echoCanceler?.enabled} control=${echoCanceler?.hasControl()}")
+                }
+            } catch (error: Exception) {
+                onStats("CALL-AUDIO AEC failed: ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
+        adaptiveCapture = adaptive != null && captureRate == 16000 && config.channels == 1 && frameBytes == 640 && resampler == null
+        if (adaptive != null && !adaptiveCapture) onStats("CALL-AEC unsupported capture rate=$captureRate channels=${config.channels} frameBytes=$frameBytes; microphone bypass")
         recorder = nextRecorder
         socket = nextSocket
         return try {
@@ -169,11 +197,12 @@ internal class MicrophoneUplink(
         Log.w(TAG, "microphone unavailable: $reason")
         status = reason
         running.set(false)
+        release()
     }
 
     private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
         val frame = ByteArray(frameBytes)
-        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
+        val readBuffer = ByteArray(if (adaptiveCapture) frame.size else maxOf(frame.size, MIN_READ_BYTES))
         val counters = MicrophoneCounters()
         var filled = 0
         try {
@@ -186,6 +215,8 @@ internal class MicrophoneUplink(
                 if (count == 0) {
                     continue
                 }
+                if (config.audioType.equals("telephony", true)) echoSuppression?.capture(readBuffer, count)
+                val readEndNanos = System.nanoTime()
                 val converter = resampler
                 val available = converter?.processInto(readBuffer, count) ?: count
                 val samples = converter?.output ?: readBuffer
@@ -196,6 +227,7 @@ internal class MicrophoneUplink(
                     filled += copied
                     offset += copied
                     if (filled == frame.size) {
+                        if (adaptiveCapture) adaptive?.process(frame, readEndNanos - (available-offset).toLong()*1_000_000_000L/32000)
                         sendFrame(socket, counters, frame)
                         filled = 0
                     }
@@ -300,6 +332,7 @@ internal class MicrophoneUplink(
     @Synchronized
     private fun release() {
         running.set(false)
+        runCatching { echoCanceler?.release() }; echoCanceler = null
         val currentRecorder = recorder
         recorder = null
         try {
@@ -315,7 +348,7 @@ internal class MicrophoneUplink(
             // Best effort.
         }
         // A capture thread still encoding gets an exception, not freed native memory (encoder's own lock).
-        opus?.close()
+        try { opus?.close() } finally { callLease?.close(); callLease = null }
     }
 
     private companion object {

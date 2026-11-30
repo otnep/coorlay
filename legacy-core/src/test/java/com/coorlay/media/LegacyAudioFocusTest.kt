@@ -34,6 +34,17 @@ class LegacyAudioFocusTest {
     /** Delivers a focus change the way the OEM player's request would. */
     private fun focusChange(event: Int) = audio.lastAudioFocusRequest.listener.onAudioFocusChange(event)
 
+    @Test fun nativeCallLateFocusLossDoesNotParkOrPauseMusic() {
+        focus.acquire(track(), music = true)
+        focus.setNativeCallActive(true)
+        focusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(focus.parked)
+        assertEquals(0, lost)
+        assertEquals(0f, focus.volume(music = true))
+        focus.setNativeCallActive(false)
+        assertEquals(1f, focus.volume(music = true))
+    }
+
     @Test fun permanentLossParksMusicButNotPrompts() {
         focus.acquire(track(), music = true)
         focusChange(AudioManager.AUDIOFOCUS_LOSS)
@@ -105,5 +116,32 @@ class LegacyAudioFocusTest {
         assertSame(first, audio.lastAudioFocusRequest)
         assertTrue(focus.reclaim("back"))
         assertNotSame(first, audio.lastAudioFocusRequest)
+    }
+    @Test fun nativeCallMutesAllStreamsAndPreventsReclaimUntilFinished() {
+        focus.acquire(track(), music = true)
+        focusChange(AudioManager.AUDIOFOCUS_LOSS)
+        focus.setNativeCallActive(true)
+        val request = audio.lastAudioFocusRequest
+        assertEquals(0f, focus.volume(music = true))
+        assertEquals(0f, focus.volume(music = false))
+        assertFalse(focus.reclaim("test while HFP owns audio"))
+        focus.acquire(track(), music = false)
+        assertSame(request, audio.lastAudioFocusRequest)
+        focus.setNativeCallActive(false)
+        assertTrue(focus.reclaim("call finished"))
+        assertEquals(1f, focus.volume(music = true))
+        assertEquals(1f, focus.volume(music = false))
+        focus.close()
+    }
+
+    @Test fun nativeCallAbandonsHeldFocusAndRestoresAfterCall() {
+        focus.acquire(track(), music = true)
+        val listener = audio.lastAudioFocusRequest.listener
+        focus.setNativeCallActive(true)
+        assertSame(listener, audio.lastAbandonedAudioFocusListener)
+        assertEquals(0f, focus.volume(false))
+        focus.setNativeCallActive(false)
+        assertEquals(1f, focus.volume(false))
+        focus.close()
     }
 }

@@ -12,6 +12,17 @@ class ConnectionJournalTest {
 
     private fun ConnectionJournal.lines() = text().lines().map { it.substringAfter(' ') }
 
+    @Test fun callDiagnosticsSurviveNavigationJournalRotation() {
+        val journal = ConnectionJournal(folder.root, maxFileBytes = 100)
+        journal.add("CALL-AEC start")
+        repeat(30) { journal.add("navigation $it with padding") }
+        journal.flush(2000)
+        val call = java.io.File(folder.root, "call-audio-journal.txt").readText()
+        assertTrue(call.contains("CALL-AEC start"))
+        assertFalse(call.contains("navigation"))
+        journal.close()
+    }
+
     @Test fun linesReachMemoryAndFileAfterFlush() {
         val journal = ConnectionJournal(folder.root)
         journal.add("first"); journal.add("second")

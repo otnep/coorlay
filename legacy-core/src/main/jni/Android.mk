@@ -33,3 +33,12 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(OPUS) $(LOCAL_PATH)/$(OPUS)/include $(LOCAL_
     $(LOCAL_PATH)/$(OPUS)/silk/fixed $(LOCAL_PATH)/$(OPUS)/src
 LOCAL_CFLAGS := $(OPUS_CFLAGS)
 include $(BUILD_SHARED_LIBRARY)
+
+# SpeexDSP 1.2.1, fixed-point AEC only; 16 kHz mono calls, no music processing.
+include $(CLEAR_VARS)
+LOCAL_MODULE := coorlay_call_aec
+LOCAL_SRC_FILES := call_aec_jni.c speexdsp/libspeexdsp/mdf.c speexdsp/libspeexdsp/fftwrap.c speexdsp/libspeexdsp/kiss_fft.c speexdsp/libspeexdsp/kiss_fftr.c
+LOCAL_C_INCLUDES := $(LOCAL_PATH)/speexdsp/include $(LOCAL_PATH)/speexdsp/libspeexdsp
+LOCAL_CFLAGS := -O2 -DFIXED_POINT -DUSE_KISS_FFT -DEXPORT= -fvisibility=hidden
+LOCAL_LDLIBS := -lm
+include $(BUILD_SHARED_LIBRARY)

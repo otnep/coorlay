@@ -246,6 +246,34 @@ internal class SettingsScreens(private val activity: Activity, private val host:
                 "Start wireless CarPlay automatically when the app starts"))
 
         // The hotspot name and password are made up by coorlay and never shown (user, 2026-10-13).
+        val callAudio = panel.section(tr("Звонки", "Calls"))
+        panel.message(tr("Режим звонков выбирается перед каждым новым подключением: обычный CarPlay или звонки через Bluetooth. В Bluetooth-режиме выберите автомобиль в меню «Аудио» звонка на iPhone. Музыка вне звонка возвращается в CarPlay. Штатный экран звонка остаётся видимым.",
+            "Choose standard CarPlay or Bluetooth calls before each new connection. For Bluetooth calls, select the car under Audio on iPhone. Music returns to CarPlay outside calls. The factory call screen remains visible."))
+        setting(panel, callAudio, "experimentalCallAudio", false,
+            tr("Режим связи Android", "Android communication mode"),
+            tr("Попытка включить системный режим связи и канал звонков. AEC включается отдельной настройкой. Переподключите CarPlay после изменения. При пропадании звука выключите режим.",
+                "Requests communication mode and the call stream. AEC has a separate setting. Reconnect CarPlay after changing. Disable if audio is lost."))
+        setting(panel, callAudio, "softwareAdaptiveAec", false,
+            tr("Программное AEC звонков", "Software call AEC"),
+            tr("SpeexDSP для звонков 16 кГц. В этом режиме приложение не включает системное AEC, режим связи и приглушение микрофона. Звонки через Bluetooth должны быть выключены. Переподключите CarPlay после изменения.",
+                "SpeexDSP for 16 kHz calls. Bypasses app-controlled system AEC, communication mode and microphone attenuation. Disable Bluetooth calls. Reconnect CarPlay."))
+        setting(panel, callAudio, "systemCallAec", true,
+            tr("Системное эхоподавление AEC", "System echo cancellation AEC"),
+            tr("Подключает системный эффект к микрофону звонка независимо от режима связи. Поддержка зависит от магнитолы; результат записывается в журнал. Выключено: приложение не подключает эффект. Для сравнения выключите приглушение микрофона и звонки через Bluetooth. Переподключите CarPlay.",
+                "Attaches system AEC to the call microphone independently of communication mode. Availability and result are logged. Off: the app does not attach the effect. Disable microphone attenuation and Bluetooth calls for comparison. Reconnect CarPlay."))
+        val fullscreen = panel.section(tr("Экран", "Display"))
+        setting(panel, fullscreen, "experimentalFullscreen", false,
+            tr("CarPlay на весь экран", "Fullscreen CarPlay"),
+            tr("Видеопоток 1920 × 720, скрытие нижней панели. Переподключите CarPlay после изменения. Кнопка «Назад» возвращает меню.",
+                "Try hiding the head-unit bottom bar. Applies on returning to CarPlay. Back restores the menu and bar. On Android 4.3 touches may reveal the bar."))
+        setting(panel, fullscreen, "sixtyFps", false,
+            tr("60 FPS", "60 FPS"),
+            tr("Выключено: 30 кадров/с. Включено: 60 кадров/с. Переподключите CarPlay. При задержках верните 30 FPS.",
+                "Off: 30 fps. On: 60 fps. Reconnect CarPlay. Use 30 fps if playback stutters."))
+        setting(panel, callAudio, "softwareCallEchoSuppression", true,
+            tr("Подавление возврата голоса", "Return echo suppression"),
+            tr("Приглушает микрофон, пока говорит собеседник. При одновременной речи ваш голос может быть тише. Переподключите CarPlay после изменения.",
+                "Attenuates the microphone while the caller speaks. Your voice may be quieter during double talk. Reconnect CarPlay after changing."))
         val network = panel.section(tr("Сеть Wi-Fi", "Wi-Fi network"))
         setting(panel, network, WIFI_DIRECT, true, "Wi-Fi Direct",
             tr("Использовать Wi-Fi Direct для беспроводного подключения (если отключено - используется подключение через точку доступа)",
@@ -268,9 +296,10 @@ internal class SettingsScreens(private val activity: Activity, private val host:
             tr("Пакеты, FPS, счётчики Wi-Fi и журнал штатного Bluetooth. Включайте только для поиска сбоя; действует со следующего подключения",
                 "Packets, FPS, Wi-Fi counters and the built-in Bluetooth log. Turn on only to find a failure; applies from the next connection"))
         val selected = host.displaySelection()
-        panel.note(details, tr("Сейчас", "Now") + ": CarPlay ${selected.video.width} × ${selected.video.height}, " +
-            tr("30 кадров/с (экран ${selected.viewport.width} × ${selected.viewport.height})",
-                "30 fps (screen ${selected.viewport.width} × ${selected.viewport.height})"))
+        val fps = if (host.prefs.getBoolean("sixtyFps", false)) 60 else 30
+        panel.note(details, tr("Настройка", "Configured") + ": CarPlay ${selected.video.width} × ${selected.video.height}, " +
+            tr("$fps кадров/с (экран ${selected.viewport.width} × ${selected.viewport.height})",
+                "$fps fps (screen ${selected.viewport.width} × ${selected.viewport.height})"))
     }
     /** Folders with pictures: the remembered one and the storage roots (USB sticks first). */
     private fun chooseWallpaper() {

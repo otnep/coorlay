@@ -234,7 +234,9 @@ object DiagnosticLogExporter {
                 section("System and network", system(context))
                 section("CPU load (1 s)", cpuLoad())
                 // Newest first: a report cut short (drive pulled early) must still hold the latest run.
-                for ((name, limit) in listOf("connection-journal.txt" to Long.MAX_VALUE,
+                for ((name, limit) in listOf("call-audio-journal.txt" to Long.MAX_VALUE,
+                        "call-audio-journal.previous.txt" to Long.MAX_VALUE,
+                        "connection-journal.txt" to Long.MAX_VALUE,
                         "connection-journal.previous.txt" to PREVIOUS_JOURNAL_TAIL_BYTES)) {
                     val journal = File(context.filesDir, name)
                     if (journal.exists()) {

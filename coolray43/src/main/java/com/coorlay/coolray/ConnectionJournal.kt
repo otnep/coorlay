@@ -57,7 +57,19 @@ internal class ConnectionJournal(
             lines.addLast(stamped)
             stamped
         }
-        execute { append(entry) }
+        val callAudio = line.startsWith("CALL-AEC") || line.startsWith("CALL-AUDIO") ||
+            line.startsWith("Microphone") || line.startsWith("coorlay ")
+        execute {
+            append(entry)
+            if (callAudio) try {
+                val callFile = File(directory, "call-audio-journal.txt")
+                if (callFile.length() > 256 * 1024) {
+                    val previous = File(directory, "call-audio-journal.previous.txt")
+                    previous.delete(); callFile.renameTo(previous)
+                }
+                callFile.appendText(entry + "\n", Charsets.UTF_8)
+            } catch (error: Exception) { onWriteError(error) }
+        }
         return entry
     }
 

@@ -10,8 +10,8 @@ internal object CarPlayResolution {
     }
     data class Selection(val viewport: Size, val base: Size, val video: Size,
         val automatic: Boolean, val reduced: Boolean) {
-        fun diagnostic() = "DISPLAY viewport=$viewport mode=${if (automatic) "auto" else "fixed"} " +
-            "base=$base video=$video reduced=$reduced limit=$MAX_WIDTH" + "x$MAX_HEIGHT fps=30"
+        fun diagnostic(fps: Int = 30) = "DISPLAY viewport=$viewport mode=${if (automatic) "auto" else "fixed"} " +
+            "base=$base video=$video reduced=$reduced limit=$MAX_WIDTH" + "x$MAX_HEIGHT fps=$fps"
     }
 
     val FACTORY = Size(1920, 640)

@@ -13,3 +13,5 @@
 # Platform-internal SSL classes of old Android versions, present on the device, not in the SDK.
 -dontwarn com.android.org.conscrypt.SSLParametersImpl
 -dontwarn org.apache.harmony.xnet.provider.jsse.SSLParametersImpl
+
+-keep class com.coorlay.media.NativeCallAec { *; }
