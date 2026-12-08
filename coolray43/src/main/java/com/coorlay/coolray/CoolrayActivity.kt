@@ -142,7 +142,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     }
     private lateinit var screen: SurfaceView
     private lateinit var content: FrameLayout
-    private var sessionCanvas: CarPlayResolution.Size? = null
+    private var sessionDisplay: CarPlayResolution.Selection? = null
+    private val carPlayFullscreen by lazy { CarPlayFullscreen(this, ::onBackPressed) { log(it, display = false) } }
     private lateinit var home: CoorlayHomeView
     private lateinit var sessionBar: LinearLayout
     /** The coorlay home screen is shown over a running CarPlay session («Назад»). */
@@ -387,17 +388,23 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         if (intent.getBooleanExtra(EXTRA_AUTOSTART, false)) moveToBackgroundForAutostart()
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-    /** Always fitted to the screen at full load: the resolution switches were removed (agreed 2026-10-13). */
+    @Suppress("DEPRECATION")
     private fun displaySelection(): CarPlayResolution.Selection {
-        val fallback = android.graphics.Point()
-        windowManager.defaultDisplay.getSize(fallback)
+        val display = windowManager.defaultDisplay
+        val fallback = android.graphics.Point().also(display::getSize)
         val width = content.width.takeIf { it > 0 } ?: fallback.x
         val height = content.height.takeIf { it > 0 } ?: fallback.y
-        return CarPlayResolution.select(width, height, automatic = true, reduced = false)
+        val fullDisplay = if (prefs.getBoolean(CARPLAY_FULLSCREEN, false)) {
+            val real = android.graphics.Point().also(display::getRealSize)
+            if (real.x >= 2 && real.y >= 2) CarPlayResolution.Size(real.x, real.y)
+            else CarPlayResolution.select(width, height).viewport
+        } else null
+        val fps = if (prefs.getBoolean(CARPLAY_60_FPS, false)) 60 else 30
+        return CarPlayResolution.select(width, height, fullDisplay = fullDisplay, fps = fps)
     }
     private fun updateVideoBounds(width: Int = content.width, height: Int = content.height) {
         if (width <= 0 || height <= 0) return
-        val video = sessionCanvas ?: displaySelection().video
+        val video = (sessionDisplay ?: displaySelection()).video
         val fitted = CarPlayResolution.fit(CarPlayResolution.Size(width, height), video)
         val params = screen.layoutParams as FrameLayout.LayoutParams
         if (params.width != fitted.width || params.height != fitted.height) {
@@ -1013,6 +1020,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     }
     override fun onPause() {
         resumed = false
+        updateFullscreen()
         if (pendingVpn) vpnWindowDeparted = true
         if (SystemClock.uptimeMillis() < callKeyReturnUntil) {
             callKeyReturnUntil = 0L
@@ -1029,6 +1037,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         resumed = true
+        updateFullscreen()
         // After the USB-attach and VPN paths have had their turn; the root installer opens coorlay when it is done.
         handler.removeCallbacks(probeTick)
         handler.postDelayed(probeTick, WIFI_DIRECT_PROBE_DELAY_MS)
@@ -1115,7 +1124,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         // Snapshot on the UI thread once. Settings and subsequent window changes
         // must not change the negotiated canvas or touch coordinates mid-session.
         val display = displaySelection()
-        sessionCanvas = display.video
+        sessionDisplay = display
         updateVideoBounds()
         log(display.diagnostic(), display = false)
         showHome()
@@ -1162,7 +1171,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 val microphone = true
                 val appName = getString(R.string.app_name)
                 val airplay = AirPlayConfig(appName, CoorlayBootstrap.deviceId(identity), mac, "220.68",
-                    AirPlayDisplayConfig(size.width, size.height, fps = 30), hevc = false, microphone = microphone,
+                    AirPlayDisplayConfig(size.width, size.height, fps = display.fps), hevc = false, microphone = microphone,
                     manufacturer = appName, model = "Coolray Neusoft", oemLabel = "GEELY",
                     // CarPlay's "back to the car" icon; without it iOS shows a blank tile with no label.
                     icons = listOf(AirPlayIcon(256, 256, resources.openRawResource(R.raw.ic_car_home).use { it.readBytes() })),
@@ -1446,7 +1455,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         } else if (menuOverCarPlay && videoActive) {
             showCarPlayView()
         } else if (videoActive) {
-            toggleSessionBar()
+            if (sessionDisplay?.fullscreen == true) showAppMenu() else toggleSessionBar()
         } else if (controller != null || pendingVpn) {
             stopSession(releaseHotspot = true); log(tr("Отключено", "Disconnected"))
         } else super.onBackPressed()
@@ -1454,23 +1463,30 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     private fun showHome() {
         videoActive = false
         menuOverCarPlay = false
+        updateFullscreen()
         handler.removeCallbacks(hideSessionBar)
         home.visibility = View.VISIBLE; sessionBar.visibility = View.GONE
         home.carPlayRunning(null)
     }
-    /** CarPlay full screen; Back opens the two buttons. */
+    /** Show CarPlay and apply the display mode negotiated for this session. */
     private fun showCarPlayView() {
         menuOverCarPlay = false
         home.visibility = View.GONE; sessionBar.visibility = View.GONE
+        updateFullscreen()
     }
     /** «Назад»: the coorlay home screen while CarPlay keeps running underneath. */
     private fun showAppMenu() {
         menuOverCarPlay = true
+        updateFullscreen()
         handler.removeCallbacks(hideSessionBar)
         sessionBar.visibility = View.GONE
         home.visibility = View.VISIBLE
         home.carPlayRunning(sessionWireless)
         log("CarPlay keeps running under the coorlay menu", display = false)
+    }
+    private fun updateFullscreen() {
+        if (resumed && videoActive && !menuOverCarPlay && sessionDisplay?.fullscreen == true) carPlayFullscreen.show()
+        else carPlayFullscreen.hide()
     }
     /**
      * Automatic connection: a USB iPhone is handled by its attach intent; otherwise a wireless attempt through the
@@ -1559,7 +1575,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         usbRecovery.reset()
         cancelPreflight()
         generation++
-        sessionCanvas = null
+        sessionDisplay = null
         if (!destroyed) updateVideoBounds()
         handler.removeCallbacks(clusterTick)
         handler.removeCallbacks(wlanTick); wlanStats = null

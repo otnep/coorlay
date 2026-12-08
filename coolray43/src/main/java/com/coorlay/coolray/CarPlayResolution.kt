@@ -2,6 +2,9 @@ package com.coorlay.coolray
 
 import kotlin.math.min
 
+internal const val CARPLAY_FULLSCREEN = "experimentalFullscreen"
+internal const val CARPLAY_60_FPS = "sixtyFps"
+
 /** Pixel sizes, independent of density. Keep the factory size as an explicit fallback. */
 internal object CarPlayResolution {
     data class Size(val width: Int, val height: Int) {
@@ -9,9 +12,9 @@ internal object CarPlayResolution {
         override fun toString() = "${width}x$height"
     }
     data class Selection(val viewport: Size, val base: Size, val video: Size,
-        val automatic: Boolean, val reduced: Boolean) {
+        val automatic: Boolean, val reduced: Boolean, val fullscreen: Boolean, val fps: Int) {
         fun diagnostic() = "DISPLAY viewport=$viewport mode=${if (automatic) "auto" else "fixed"} " +
-            "base=$base video=$video reduced=$reduced limit=$MAX_WIDTH" + "x$MAX_HEIGHT fps=30"
+            "base=$base video=$video reduced=$reduced fullscreen=$fullscreen limit=${MAX_WIDTH}x$MAX_HEIGHT fps=$fps"
     }
 
     val FACTORY = Size(1920, 640)
@@ -20,13 +23,14 @@ internal object CarPlayResolution {
     const val MAX_WIDTH = 1920
     const val MAX_HEIGHT = 1080
 
-    fun select(width: Int, height: Int, automatic: Boolean = true, reduced: Boolean = false): Selection {
+    fun select(width: Int, height: Int, automatic: Boolean = true, reduced: Boolean = false,
+        fullDisplay: Size? = null, fps: Int = 30): Selection {
         val viewport = if (width >= 2 && height >= 2) Size(width, height) else FACTORY
-        val requested = if (automatic) viewport else FACTORY
+        val requested = fullDisplay ?: if (automatic) viewport else FACTORY
         val factor = min(1.0, min(MAX_WIDTH.toDouble() / requested.width, MAX_HEIGHT.toDouble() / requested.height))
         val base = scaled(requested, factor)
         val video = if (reduced) scaled(base, 27.0 / 40.0) else base
-        return Selection(viewport, base, video, automatic, reduced)
+        return Selection(viewport, base, video, automatic, reduced, fullscreen = fullDisplay != null, fps = fps)
     }
 
     /** Fit the frozen session canvas into the current window without stretching. */

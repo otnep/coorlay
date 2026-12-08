@@ -1,8 +1,15 @@
 package com.coorlay.airplay
 
 import java.io.Closeable
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,6 +56,46 @@ class CarPlayAudioStreamIsolationTest {
             engine.onTeardown(session, 100)
             assertEquals(setOf(AudioStreamId(100, "media"), AudioStreamId(100, "default")), stopped.toSet())
             assertEquals(setOf(CarPlayMediaEngine.StreamKey(session, 102, "media")), streams(engine).keys)
+        } finally {
+            engine.onSessionClosed(session)
+            session.close()
+        }
+    }
+
+    @Test fun pcmCallDoesNotPlayDuplicateOrLatePacketsAcrossTimestampWrap() {
+        val received = CopyOnWriteArrayList<Int>()
+        val lastPacket = CountDownLatch(1)
+        val engine = CarPlayMediaEngine(object : MediaSink {
+            override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
+                received.add(sample)
+                if (sample == 320) lastPacket.countDown()
+            }
+        })
+        val session = session()
+        try {
+            val setup = setup("telephony") + ("audioFormat" to 0x10L) // 16 kHz mono LPCM
+            val port = engine.onAudio(session, 100, setup)!!["dataPort"] as Int
+            val key = AirPlayCrypto.hkdfSha512(
+                session.sharedSecret!!, "DataStream-Salt42".toByteArray(), "DataStream-Output-Encryption-Key".toByteArray(),
+            )
+            DatagramSocket().use { socket ->
+                val destination = InetAddress.getLoopbackAddress()
+                fun send(sequence: Int, sample: Int) {
+                    val header = ByteBuffer.allocate(12).putShort(0x8060.toShort()).putShort(sequence.toShort())
+                        .putInt(sample).putInt(1).array()
+                    val nonce = AirPlayCrypto.nonce64(sequence.toLong())
+                    val wire = header + AirPlayCrypto.chachaSeal(key, nonce, ByteArray(640), header.copyOfRange(4, 12)) +
+                        nonce.copyOfRange(4, 12)
+                    socket.send(DatagramPacket(wire, wire.size, destination, port))
+                }
+                send(2, -320)
+                send(2, -320)
+                send(3, 0)
+                send(1, -640)
+                send(4, 320)
+                assertTrue("Final RTP packet was not delivered", lastPacket.await(3, TimeUnit.SECONDS))
+            }
+            assertEquals(listOf(-320, 0, 320), received.toList())
         } finally {
             engine.onSessionClosed(session)
             session.close()

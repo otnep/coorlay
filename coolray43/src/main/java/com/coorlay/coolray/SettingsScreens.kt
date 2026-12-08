@@ -67,8 +67,8 @@ internal class SettingsScreens(private val activity: Activity, private val host:
     /** The settings sections, in menu order (2 × 2, agreed 2026-10-13). */
     private enum class Section(private val ruTitle: String, private val enTitle: String,
         private val ruDescription: String, private val enDescription: String, val symbol: Int) {
-        CONNECTION("Подключение", "Connection", "Автозапуск, автоподключение и сеть Wi-Fi",
-            "Autostart, automatic connection and Wi-Fi network", 2),
+        CONNECTION("Подключение", "Connection", "Экран CarPlay, автозапуск и сеть Wi-Fi",
+            "CarPlay display, autostart and Wi-Fi network", 2),
         PHONE("Bluetooth", "Bluetooth", "Выбор телефона и сопряжение", "Phone choice and pairing", 3),
         BACKGROUND("Фон", "Background", "Картинка главного экрана и меню", "Picture for the home screen and menus", 0),
         DIAGNOSTICS("Диагностика", "Diagnostics", "Журнал, сохранение лога и проверки", "Journal, log saving and checks", 4);
@@ -236,6 +236,14 @@ internal class SettingsScreens(private val activity: Activity, private val host:
     private fun connectionSettings(panel: CoorlayPanel) {
         // Firmware Wi-Fi diagnostics go to the journal; the form shows only the settings.
         journal.execute { ConnectionDiagnostics.wifi(activity.applicationContext).forEach { host.log(it, display = false) } }
+        val display = panel.section(tr("Экран CarPlay", "CarPlay display"))
+        setting(panel, display, CARPLAY_FULLSCREEN, false, tr("Полный экран", "Fullscreen"),
+            tr("Использует весь экран и скрывает нижнюю панель, если магнитола это поддерживает. Действует со следующего подключения.",
+                "Uses the full display and hides the bottom bar on supported head units. Applies on the next connection."))
+        setting(panel, display, CARPLAY_60_FPS, false, tr("60 FPS", "60 FPS"),
+            tr("Выключено — 30 кадров/с. Включено — 60 кадров/с. Действует со следующего подключения.",
+                "Off uses 30 fps. On requests 60 fps. Applies on the next connection."))
+
         val auto = panel.section(tr("Автозапуск", "Autostart"))
         setting(panel, auto, "autoConnect", true, tr("Автозапуск", "Autostart"),
             tr("Автоматически запускать coorlay в фоне, при включении",
@@ -268,9 +276,9 @@ internal class SettingsScreens(private val activity: Activity, private val host:
             tr("Пакеты, FPS, счётчики Wi-Fi и журнал штатного Bluetooth. Включайте только для поиска сбоя; действует со следующего подключения",
                 "Packets, FPS, Wi-Fi counters and the built-in Bluetooth log. Turn on only to find a failure; applies from the next connection"))
         val selected = host.displaySelection()
-        panel.note(details, tr("Сейчас", "Now") + ": CarPlay ${selected.video.width} × ${selected.video.height}, " +
-            tr("30 кадров/с (экран ${selected.viewport.width} × ${selected.viewport.height})",
-                "30 fps (screen ${selected.viewport.width} × ${selected.viewport.height})"))
+        panel.note(details, tr("Настроено", "Configured") + ": CarPlay ${selected.video.width} × ${selected.video.height}, " +
+            tr("${selected.fps} кадров/с (доступно ${selected.viewport.width} × ${selected.viewport.height})",
+                "${selected.fps} fps (viewport ${selected.viewport.width} × ${selected.viewport.height})"))
     }
     /** Folders with pictures: the remembered one and the storage roots (USB sticks first). */
     private fun chooseWallpaper() {

@@ -155,6 +155,11 @@ class CarPlayMediaEngine(
             type,
             audioType,
         )
+        val pcmCall = audioType == "telephony" && format.codec == AudioCodecKind.LPCM
+        if (audioType == "telephony") {
+            session.logDebug("CALL playback setup type=$type codec=${format.codec} " +
+                "rate=${format.decodeRate} channels=${format.channels}")
+        }
         Log.i(
             TAG,
             "airplay audio format type=$type audioType=$audioType codec=${format.codec} " +
@@ -172,6 +177,8 @@ class CarPlayMediaEngine(
         val audio = AudioStream(key, type, session::logDebug)
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
+                private var lastPcmCallSample: Int? = null
+
                 override fun onStarted(firstSample: Int) {
                     meta.firstSample = firstSample
                     meta.originNs = System.nanoTime()
@@ -179,8 +186,15 @@ class CarPlayMediaEngine(
                     microphone?.let { sink.onMicrophoneStarted(streamId, it) }
                 }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) =
+                override fun onRtp(rtp: ByteArray, sample: Int) {
+                    if (pcmCall) {
+                        // LPCM plays in arrival order. Skip stale audio, comparing RTP timestamps modulo 2^32.
+                        val previous = lastPcmCallSample
+                        if (previous != null && sample - previous <= 0) return
+                        lastPcmCallSample = sample
+                    }
                     sink.onAudioRtp(streamId, format, rtp, sample)
+                }
 
                 override fun onPacket(
                     wire: ByteArray,
