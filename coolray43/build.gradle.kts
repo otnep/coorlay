@@ -25,8 +25,8 @@ android {
         applicationId = "com.coorlay"
         minSdk = 18
         targetSdk = 22
-        versionCode = 12
-        versionName = "1.0.5-pre.1"
+        versionCode = 17
+        versionName = "1.0.5"
         multiDexEnabled = true
         // ClusterMediaTest's relay runs in the test package's own process, which loads only the main DEX.
         multiDexKeepProguard = file("multidex-test-keep.pro")
@@ -61,6 +61,7 @@ android {
         // A release writes nothing to logcat: the firmware's logTool.sh copies logcat to the flash all the time.
         if (!defaultConfig.versionName.orEmpty().endsWith("-debug")) proguardFiles("proguard-nolog.pro")
     }
+    testOptions.unitTests.isIncludeAndroidResources = true
     // Factory API-18 installation, not a Play Store publication.
     lint { abortOnError = true; disable += "ExpiredTargetSdkVersion" }
 }

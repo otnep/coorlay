@@ -8,8 +8,9 @@ class WirelessConnectionProofTest {
         var saves = 0
         val proof = WirelessConnectionProof<Any>()
         proof.begin(1) { saves++ }
-        proof.activate(1, Any())
-        proof.authenticated(1)
+        val session = Any()
+        proof.activate(1, session)
+        proof.authenticated(1, session)
         assertEquals(0, saves)
     }
 
@@ -20,11 +21,11 @@ class WirelessConnectionProofTest {
             val proof = WirelessConnectionProof<Any>()
             proof.begin(1) { saves++ }
             proof.activate(1, session)
-            if (videoFirst) proof.rendered(1, session) else proof.authenticated(1)
+            if (videoFirst) proof.rendered(1, session) else proof.authenticated(1, session)
             assertEquals(0, saves)
-            if (videoFirst) proof.authenticated(1) else proof.rendered(1, session)
+            if (videoFirst) proof.authenticated(1, session) else proof.rendered(1, session)
             proof.rendered(1, session)
-            proof.authenticated(1)
+            proof.authenticated(1, session)
             assertEquals(1, saves)
         }
     }
@@ -36,13 +37,13 @@ class WirelessConnectionProofTest {
         val proof = WirelessConnectionProof<Any>()
         proof.begin(1) { saves++ }
         proof.activate(1, old)
-        proof.authenticated(1)
+        proof.authenticated(1, old)
         proof.begin(2) { saves++ }
         proof.activate(2, current)
         proof.rendered(1, old)
-        proof.authenticated(1)
+        proof.authenticated(1, old)
         proof.rendered(2, old)
-        proof.authenticated(2)
+        proof.authenticated(2, current)
         assertEquals(0, saves)
         proof.rendered(2, current)
         assertEquals(1, saves)
@@ -56,10 +57,10 @@ class WirelessConnectionProofTest {
         proof.activate(1, session)
         proof.rendered(1, session)
         proof.end(1, session)
-        proof.authenticated(1)
+        proof.authenticated(1, session)
         proof.clear()
         proof.activate(1, session)
-        proof.authenticated(1)
+        proof.authenticated(1, session)
         proof.rendered(1, session)
         assertEquals(0, saves)
     }
@@ -71,11 +72,12 @@ class WirelessConnectionProofTest {
         val proof = WirelessConnectionProof<Any>()
         proof.begin(1) { saves++ }
         proof.activate(1, first)
-        proof.authenticated(1)
+        proof.authenticated(1, first)
         proof.activate(1, second)
         proof.rendered(1, second)
+        proof.authenticated(1, first)
         assertEquals(0, saves)
-        proof.authenticated(1)
+        proof.authenticated(1, second)
         assertEquals(1, saves)
     }
 }

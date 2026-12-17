@@ -56,7 +56,7 @@ interface AirPlayMediaHandler {
     fun onFeedback(session: AirPlaySession): Map<String, Any?>? = null
     fun onTeardown(session: AirPlaySession, type: Int) {}
     fun onSessionClosed(session: AirPlaySession) {}
-    fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {}
+    fun setIapTunnelHandler(handler: ((AirPlaySession, BlockingDuplexByteStream) -> Boolean)?) {}
     fun onSetupResponseSent(session: AirPlaySession) {}
 }
 
@@ -336,6 +336,7 @@ class AirPlaySession(
                 accumulated += plaintext
                 val parsed = RtspMessage.parseMessages(accumulated)
                 accumulated = parsed.rest
+                var setupAccepted = false
                 for (request in parsed.messages) {
                     val cseq = request.headers["cseq"] ?: "-"
                     val path = request.path.lowercase()
@@ -365,6 +366,7 @@ class AirPlaySession(
                     val wire = RtspMessage.buildResponse(request, response)
                     trace { "airplay control tx wireHex=${wire.toHex()}" }
                     output.write(cipher?.encrypt(wire) ?: wire)
+                    if (request.method == "SETUP" && (response.status ?: 200) == 200) setupAccepted = true
                     if (cipher == null && pairVerify.controlKeys != null) {
                         val keys = pairVerify.controlKeys!!
                         cipher = ControlCipher(keys.readKey, keys.writeKey)
@@ -372,7 +374,7 @@ class AirPlaySession(
                     }
                 }
                 output.flush()
-                notifySetupResponseSent()
+                if (setupAccepted && !closed.get()) notifySetupResponseSent()
             }
         } catch (error: Exception) {
             closeReason = "control I/O failed: ${error.message ?: error.javaClass.simpleName}"

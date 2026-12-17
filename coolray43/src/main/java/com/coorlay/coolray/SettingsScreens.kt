@@ -26,7 +26,7 @@ internal class SettingsScreens(private val activity: Activity, private val host:
         fun log(message: String, display: Boolean = true)
         /** Cancels Bluetooth/hotspot preparation still running for a connection. */
         fun cancelPreflight()
-        fun stopSession()
+        fun disconnectCarPlay()
         /** Switches Bluetooth on without starting CarPlay. */
         fun enableBluetooth()
         fun probeBluetooth(done: (BluetoothSnapshot) -> Unit)
@@ -90,7 +90,7 @@ internal class SettingsScreens(private val activity: Activity, private val host:
         panel.action(tr("Сохранить лог", "Save log")) { chooseLogDirectory() }
         // Only while there is something to disconnect.
         if (host.videoActive) panel.action(tr("Отключить CarPlay", "Disconnect CarPlay"), danger = true) {
-            host.stopSession(); host.log(tr("Отключено", "Disconnected"))
+            host.disconnectCarPlay()
         }
         panel.show()
     }
@@ -240,9 +240,11 @@ internal class SettingsScreens(private val activity: Activity, private val host:
         setting(panel, display, CARPLAY_FULLSCREEN, false, tr("Полный экран", "Fullscreen"),
             tr("Использует весь экран и скрывает нижнюю панель, если магнитола это поддерживает. Действует со следующего подключения.",
                 "Uses the full display and hides the bottom bar on supported head units. Applies on the next connection."))
-        setting(panel, display, CARPLAY_60_FPS, false, tr("60 FPS", "60 FPS"),
-            tr("Выключено — 30 кадров/с. Включено — 60 кадров/с. Действует со следующего подключения.",
-                "Off uses 30 fps. On requests 60 fps. Applies on the next connection."))
+
+        val calls = panel.section(tr("Звонки", "Calls"))
+        setting(panel, calls, CALL_ECHO, true, tr("Дополнительное эхоподавление", "Additional echo cancellation"),
+            tr("Уменьшает возврат голоса собеседника через микрофон. Действует со следующего звонка.",
+                "Reduces the other caller’s voice returning through the microphone. Applies on the next call."))
 
         val auto = panel.section(tr("Автозапуск", "Autostart"))
         setting(panel, auto, "autoConnect", true, tr("Автозапуск", "Autostart"),
@@ -255,7 +257,7 @@ internal class SettingsScreens(private val activity: Activity, private val host:
 
         // The hotspot name and password are made up by coorlay and never shown (user, 2026-10-13).
         val network = panel.section(tr("Сеть Wi-Fi", "Wi-Fi network"))
-        setting(panel, network, WIFI_DIRECT, true, "Wi-Fi Direct",
+        setting(panel, network, WIFI_DIRECT, defaultWifiDirect(), "Wi-Fi Direct",
             tr("Использовать Wi-Fi Direct для беспроводного подключения (если отключено - используется подключение через точку доступа)",
                 "Use Wi-Fi Direct for the wireless connection (when off, the connection goes through the hotspot)"))
 
@@ -277,8 +279,8 @@ internal class SettingsScreens(private val activity: Activity, private val host:
                 "Packets, FPS, Wi-Fi counters and the built-in Bluetooth log. Turn on only to find a failure; applies from the next connection"))
         val selected = host.displaySelection()
         panel.note(details, tr("Настроено", "Configured") + ": CarPlay ${selected.video.width} × ${selected.video.height}, " +
-            tr("${selected.fps} кадров/с (доступно ${selected.viewport.width} × ${selected.viewport.height})",
-                "${selected.fps} fps (viewport ${selected.viewport.width} × ${selected.viewport.height})"))
+            tr("до ${selected.fps} кадров/с (доступно ${selected.viewport.width} × ${selected.viewport.height})",
+                "up to ${selected.fps} fps (viewport ${selected.viewport.width} × ${selected.viewport.height})"))
     }
     /** Folders with pictures: the remembered one and the storage roots (USB sticks first). */
     private fun chooseWallpaper() {
@@ -536,12 +538,14 @@ internal class SettingsScreens(private val activity: Activity, private val host:
 internal const val CHOSEN_PHONE = "chosenPhone"
 /** Wireless attempts without a press; separate from autostart and off by default since 2026-10-11. */
 internal const val AUTO_WIRELESS = "autoWireless"
+internal const val CALL_ECHO = "callResidualEcho"
 /**
- * Wireless CarPlay over Wi-Fi Direct (on by default since 2026-10-13) or, when off, over the head-unit hotspot. A new key:
- * the old "manual" switch (hotspot, on by default) is no longer read.
+ * Stock H50 uses the hotspot. A saved choice always wins, including Wi-Fi Direct on modified units.
  */
 internal const val WIFI_DIRECT = "wifiDirect"
-internal fun hotspotMode(prefs: SharedPreferences) = !prefs.getBoolean(WIFI_DIRECT, true)
+private fun isH50(firmware: String) = firmware.contains(".H50.", ignoreCase = true)
+internal fun defaultWifiDirect(firmware: String = android.os.Build.DISPLAY.orEmpty()) = !isH50(firmware)
+internal fun hotspotMode(prefs: SharedPreferences) = !prefs.getBoolean(WIFI_DIRECT, defaultWifiDirect())
 internal const val USB_CHARGING_LIMIT = "usbChargingLimit"
 internal fun defaultUsbChargingLimit(firmware: String = android.os.Build.DISPLAY.orEmpty()) =
-    firmware.contains(".H50.", ignoreCase = true)
+    isH50(firmware)

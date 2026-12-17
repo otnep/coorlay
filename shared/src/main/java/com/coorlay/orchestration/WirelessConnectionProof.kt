@@ -1,10 +1,13 @@
 package com.coorlay.orchestration
 
-/** Confirms one current session only after authenticated tunnel readiness AND a rendered frame. */
+/** Keep Wi-Fi confirmation, Bluetooth handoff and power-off tied to the same AirPlay session. */
 internal class WirelessConnectionProof<S : Any> {
     private var generation = -1
     private var session: S? = null
-    private var authenticated = false
+    private var authenticatedSession: S? = null
+    private var requested = false
+    private var handedOff = false
+    private var powerOffScheduled = false
     private var rendered = false
     private var confirmation: (() -> Unit)? = null
 
@@ -17,14 +20,51 @@ internal class WirelessConnectionProof<S : Any> {
     @Synchronized fun activate(generation: Int, session: S) {
         if (this.generation != generation || this.session === session) return
         this.session = session
-        authenticated = false
+        // A type-130 SETUP can finish before RECORD on this same session.
+        if (authenticatedSession !== session) authenticatedSession = null
+        requested = false
+        handedOff = false
+        powerOffScheduled = false
         rendered = false
     }
 
-    @Synchronized fun authenticated(generation: Int) {
-        if (this.generation != generation || session == null) return
-        authenticated = true
+    @Synchronized fun authenticated(generation: Int, session: S) {
+        if (this.generation != generation || (this.session != null && this.session !== session)) return
+        authenticatedSession = session
         confirmIfReady()
+    }
+
+    @Synchronized fun tunnelClosed(generation: Int) {
+        if (this.generation != generation) return
+        authenticatedSession = null
+        handedOff = false
+        powerOffScheduled = false
+    }
+
+    @Synchronized fun active(generation: Int): Boolean = this.generation == generation && session != null
+
+    @Synchronized fun request(generation: Int, session: S): Boolean {
+        if (this.generation != generation || this.session !== session || requested) return false
+        requested = true
+        return true
+    }
+
+    @Synchronized fun waiting(generation: Int, session: S): Boolean =
+        this.generation == generation && this.session === session && requested && !handedOff
+
+    @Synchronized fun takeHandoff(generation: Int, session: S): Boolean {
+        if (!waiting(generation, session) || authenticatedSession !== session) return false
+        handedOff = true
+        return true
+    }
+
+    @Synchronized fun handedOff(generation: Int, session: S): Boolean =
+        this.generation == generation && this.session === session && handedOff
+
+    @Synchronized fun takePowerOff(generation: Int, session: S): Boolean {
+        if (!handedOff(generation, session) || !rendered || powerOffScheduled) return false
+        powerOffScheduled = true
+        return true
     }
 
     @Synchronized fun rendered(generation: Int, session: S) {
@@ -37,22 +77,27 @@ internal class WirelessConnectionProof<S : Any> {
         this.generation == generation && session != null && rendered
 
     @Synchronized fun end(generation: Int, session: S) {
-        if (this.generation != generation || this.session !== session) return
+        if (this.generation != generation) return
+        if (authenticatedSession === session) tunnelClosed(generation)
+        if (this.session !== session) return
         this.session = null
-        authenticated = false
+        requested = false
         rendered = false
     }
 
     @Synchronized fun clear() {
         generation = -1
         session = null
-        authenticated = false
+        authenticatedSession = null
+        requested = false
+        handedOff = false
+        powerOffScheduled = false
         rendered = false
         confirmation = null
     }
 
     private fun confirmIfReady() {
-        if (!authenticated || !rendered) return
+        if (session == null || authenticatedSession !== session || !rendered) return
         val callback = confirmation ?: return
         confirmation = null
         callback()

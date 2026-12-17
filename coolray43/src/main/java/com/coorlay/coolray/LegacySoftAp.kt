@@ -44,6 +44,26 @@ internal object HeadUnitNetwork {
     }
 }
 
+/** UI thread. Keep the network used by this attempt until it is released, even if Settings changes. */
+internal class SessionHotspot(private val stop: (HotspotSettings) -> Unit) {
+    var settings: HotspotSettings? = null
+        private set
+
+    fun prepare(prefs: android.content.SharedPreferences, created: (HotspotSettings) -> Unit = {}) {
+        val next = if (hotspotMode(prefs)) HeadUnitNetwork.ensure(prefs, created) else null
+        val current = settings
+        if (current != null && current.ssid == next?.ssid && current.credential == next.credential) return
+        release()
+        settings = next
+    }
+
+    fun release() {
+        val current = settings ?: return
+        settings = null
+        stop(current)
+    }
+}
+
 data class HotspotResult(val ready: Boolean, val error: String? = null) {
     fun describe() = "HOTSPOT ready=$ready" + (error?.let { "; $it" } ?: "")
 }
@@ -110,11 +130,16 @@ object LegacySoftAp {
     @Suppress("DEPRECATION")
     fun stop(context: Context, settings: HotspotSettings, report: (String) -> Unit) {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        // Cancellation can arrive after Android accepted start, while the AP is still ENABLING.
+        // Wait on the same worker, then check the actual network before turning it off.
+        val getState = wifi.javaClass.getMethod("getWifiApState")
+        val startDeadline = android.os.SystemClock.elapsedRealtime() + 5000
+        while (getState.invoke(wifi) == 12 && android.os.SystemClock.elapsedRealtime() < startDeadline) Thread.sleep(200)
         if (runsWith(context, settings) != true) { report("HOTSPOT stop skipped: coorlay network not running"); return }
         val setEnabled = wifi.javaClass.getMethod("setWifiApEnabled", WifiConfiguration::class.java, Boolean::class.javaPrimitiveType)
         val accepted = setEnabled.invoke(wifi, null, false) != false
-        val deadline = System.currentTimeMillis() + 5000
-        while (isEnabled(context) != false && System.currentTimeMillis() < deadline) Thread.sleep(200)
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+        while (isEnabled(context) != false && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(200)
         report("HOTSPOT stopped after the wireless session accepted=$accepted enabled=${isEnabled(context)}")
         if (clientTurnedOff) {
             clientTurnedOff = false

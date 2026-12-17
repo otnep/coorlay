@@ -15,25 +15,31 @@ internal class CarPlayFullscreen(private val activity: Activity, private val bac
     private var previousVisibility: Int? = null
     private var overlay: View? = null
 
+    private fun flags(previous: Int) =
+        previous or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+
     fun show() {
+        if (previousVisibility != null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            val decor = activity.window.decorView
+            previousVisibility = decor.systemUiVisibility
+            decor.systemUiVisibility = flags(decor.systemUiVisibility) or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        } else showLegacy()
+    }
+
+    // The API-18 head unit uses a focusable system window. It must not swallow media keys or touches.
+    internal fun showLegacy() {
         if (previousVisibility != null) return
         val decor = activity.window.decorView
         val previous = decor.systemUiVisibility
-        previousVisibility = previous
-        val flags = previous or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            decor.systemUiVisibility = flags or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            return
-        }
-
-        // On the API-18 head unit a focusable system window can keep the OEM navigation bar hidden.
+        val flags = flags(previous)
         val view = View(activity).apply {
             isFocusableInTouchMode = true
-            systemUiVisibility = flags or View.SYSTEM_UI_FLAG_IMMERSIVE
+            systemUiVisibility = flags
             setOnKeyListener { _, key, event ->
-                if (key != KeyEvent.KEYCODE_BACK) return@setOnKeyListener false
+                if (key != KeyEvent.KEYCODE_BACK) return@setOnKeyListener activity.dispatchKeyEvent(event)
                 if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) back()
                 true
             }
@@ -46,6 +52,7 @@ internal class CarPlayFullscreen(private val activity: Activity, private val bac
         }
         try {
             activity.windowManager.addView(view, params)
+            previousVisibility = previous
             overlay = view
             decor.systemUiVisibility = flags
             view.requestFocus()
@@ -53,6 +60,7 @@ internal class CarPlayFullscreen(private val activity: Activity, private val bac
         } catch (error: RuntimeException) {
             runCatching { activity.windowManager.removeViewImmediate(view) }
             overlay = null
+            previousVisibility = null
             decor.systemUiVisibility = previous
             report("DISPLAY fullscreen overlay unavailable: ${error.javaClass.simpleName}")
         }
