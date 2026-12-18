@@ -4,7 +4,7 @@
 
 coorlay adds wired and wireless CarPlay to the factory head unit of the Geely Coolray SX11 running Android 4.3. It is an experimental project.
 
-[Download coorlay 1.0.4](https://github.com/otnep/coorlay/releases/tag/v1.0.4) · [Step-by-step setup for H30, H40 and H50](RootInstall/ROOT-INSTALL.en.md)
+[Download coorlay 1.0.5](https://github.com/otnep/coorlay/releases/tag/v1.0.5) · [Step-by-step setup for H30, H40 and H50](RootInstall/ROOT-INSTALL.en.md)
 
 ## Compatibility
 
@@ -20,9 +20,9 @@ The app is designed for the factory Neusoft / GKUI head unit with a `C3ALFUS` bo
 
 Check the full head unit software version for H30, H40, or H50. Start with USB on H30. H40 compatibility is unconfirmed, but you can try the APK. On H50, turn off Wi-Fi Direct in coorlay and start with the head unit's hotspot.
 
-**If you are upgrading to 1.0.4**, save your settings before uninstalling the previous official version of coorlay. The APK signing key changed, so you will need to set up the app and pair your iPhone again.
+**To update from the official 1.0.4 release**, install the 1.0.5 APK over the existing app. If you have an older official version, see the [signing key change notes](https://github.com/otnep/coorlay/releases/tag/v1.0.4).
 
-1. Download the APK from the release and install it using the head unit's built-in file manager. [Release files](https://github.com/otnep/coorlay/releases/tag/v1.0.4) · [Step-by-step instructions](RootInstall/ROOT-INSTALL.en.md)
+1. Download the APK from the release and install it using the head unit's built-in file manager. [Release files](https://github.com/otnep/coorlay/releases/tag/v1.0.5) · [Step-by-step instructions](RootInstall/ROOT-INSTALL.en.md)
 2. **Over USB.** Connect your iPhone with a cable and select “USB connection” in coorlay.
 3. **Over Wi-Fi.** Pair your iPhone with the head unit in its built-in Bluetooth menu, then select “Wireless connection” in coorlay. To use the head unit's Wi-Fi hotspot, turn off Wi-Fi Direct under Settings → Connection.
 
