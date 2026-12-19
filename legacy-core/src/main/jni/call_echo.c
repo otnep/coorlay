@@ -7,18 +7,30 @@
 
 enum {
     FRAME = 320, WINDOW = 3 * FRAME, RING = 16384, MASK = RING - 1,
-    MAX_DELAY = 8192, TAPS = 160, LEAD = 24, MAIN = TAPS - 1 - LEAD
+    MAX_DELAY = 8192, TAPS = 160, LEAD = 24, MAIN = TAPS - 1 - LEAD,
+    TRUST_FRAMES = 4, EXPIRED = MAX_DELAY / FRAME + 2
 };
 
 typedef struct {
     float play[RING], coarse[RING / 4], mic[WINDOW], weights[TAPS];
     uint32_t written, aligned, candidate;
-    int pending, locked, frame;
+    float recentPower;
+    int pending, locked, frame, good, onsetHold, retry, sinceRender;
+    unsigned matches;
+    int reused, frozen, searches;
 } CallEcho;
 
 int call_echo_size(void) { return (int)sizeof(CallEcho); }
 
 void call_echo_render(CallEcho *s, const int16_t *pcm, int count) {
+    if (count <= 0) return;
+    if (s->sinceRender == EXPIRED) {
+        // AudioTrack stopped accepting PCM for longer than our entire delay
+        // range. Do not splice the previous word onto the next onset.
+        for (int i = 0; i < RING; ++i) s->play[i] = 0;
+        for (int i = 0; i < RING / 4; ++i) s->coarse[i] = 0;
+    }
+    s->sinceRender = 0;
     for (int i = 0; i < count; ++i) {
         uint32_t p = s->written++ & MASK;
         s->play[p] = pcm[i];
@@ -30,12 +42,42 @@ void call_echo_render(CallEcho *s, const int16_t *pcm, int count) {
 
 static void reset_filter(CallEcho *s) {
     for (int k = 0; k < TAPS; ++k) s->weights[k] = 0;
+    s->good = 0;
+    s->matches = 0;
+    s->pending = 0;
     s->locked = 0;
 }
 
 // Squared normalized correlation, independent of volume and microphone polarity.
 static float correlation(float xy, float xx, float yy) {
     return xy * xy / (xx * yy + 1.0f);
+}
+
+// A playout gap can move the reference without changing the acoustic path.
+// Validate a new offset against the *old* filter, before learning from this
+// packet. Testing just every other sample bounds the cost of a failed match.
+static int matches_path(const CallEcho *s, uint32_t end) {
+    float pp = 0, pm = 0, mm = 0;
+    for (int n = 0; n < FRAME; n += 2) {
+        float p = 0;
+        uint32_t base = end - FRAME - MAIN + n;
+        for (int k = 0; k < TAPS; ++k) p += s->weights[k] * s->play[(base+k) & MASK];
+        float m = s->mic[WINDOW-FRAME+n];
+        pp += p*p; pm += p*m; mm += m*m;
+    }
+    return pp > (FRAME / 2) * 32 * 32 && pm > 0.35f * pp && pm < 3.0f * pp &&
+        correlation(pm, pp, mm) > 0.75f;
+}
+
+// On the first two packets after silence the 60 ms measurement includes
+// mostly microphone noise. Confirm the pause in the *delayed* speaker PCM.
+static int follows_pause(const CallEcho *s, uint32_t end) {
+    float power = 0;
+    for (int i = 2 * FRAME; i < 5 * FRAME; i += 4) {
+        float sample = s->play[(end - 1 - i) & MASK];
+        power += sample * sample;
+    }
+    return power < (3 * FRAME / 4) * 64 * 64;
 }
 
 // Search 60 ms of speech at 4 kHz, then refine at full rate. Pre-emphasis
@@ -49,6 +91,7 @@ static void locate(CallEcho *s) {
         if (i) power += near4[i/4] * near4[i/4];
     }
     if (power < (WINDOW / 4) * 40 * 40) { s->pending = 0; return; }
+    ++s->searches;
     float best = 0;
     uint32_t end = 0;
     for (int d = 32; d <= MAX_DELAY; d += 4) {
@@ -79,11 +122,20 @@ static void locate(CallEcho *s) {
         if (score > best) { best = score; refined = end + d; }
     }
     if (best < 0.075f) { s->pending = 0; return; }
-    // Require two independent windows with the same delay before subtracting.
-    // Unsigned distance works even across the counter wrap.
-    if (s->locked && refined - s->aligned + 6u <= 12u) {
+    // Reuse a proven path only if it predicts the current packet. Otherwise
+    // require two independent windows as on a cold start.
+    if (s->locked && (refined == s->aligned ||
+        (refined - s->aligned + 6u <= 12u && s->matches))) {
+        // Let the adaptive filter track small clock changes while it still matches.
         s->pending = 0;
+    } else if (s->good >= TRUST_FRAMES && (best >= 0.45f || follows_pause(s, refined)) &&
+               matches_path(s, refined)) {
+        s->aligned = refined;
+        s->locked = 1;
+        s->pending = 0;
+        ++s->reused;
     } else if (s->pending && refined - s->candidate + 5u <= 10u) {
+        if (s->pending <= WINDOW / FRAME) return;
         reset_filter(s);
         s->aligned = refined;
         s->locked = 1;
@@ -101,29 +153,71 @@ int call_echo_capture(CallEcho *s, int16_t *pcm) {
     for (int i = 0; i < FRAME; ++i) s->mic[WINDOW-FRAME+i] = pcm[i];
     s->aligned += FRAME;
     s->candidate += FRAME;
-    if (s->locked && (s->written - s->aligned < LEAD || s->written - s->aligned > MAX_DELAY + FRAME))
-        reset_filter(s);
-    // Four frames between surveys. Never hold audio for the delay search.
-    if (++s->frame == 4) { s->frame = 0; locate(s); }
+    if (s->pending) ++s->pending;
+    if (s->locked && (s->written - s->aligned < LEAD || s->written - s->aligned > MAX_DELAY + FRAME)) {
+        s->locked = 0;
+        s->pending = 0;
+        s->matches = 0;
+    }
+    float mm = 0;
+    for (int n = 0; n < FRAME; ++n) mm += (float)pcm[n] * pcm[n];
+    // Probe the first audible packet after a pause instead of waiting for
+    // the next 80 ms survey. Skip the expensive search during silence.
+    if (s->onsetHold) --s->onsetHold;
+    int onset = s->good >= TRUST_FRAMES && !s->onsetHold &&
+        mm > FRAME * 64 * 64 && mm > 3.0f * s->recentPower;
+    s->recentPower += 0.35f * (mm - s->recentPower);
+    if (onset) s->onsetHold = 6;
+    if (s->sinceRender < EXPIRED) ++s->sinceRender;
+    if (s->sinceRender == EXPIRED) {
+        s->locked = s->pending = s->retry = 0;
+        s->matches = 0;
+        return -1;
+    }
+    // A stable prediction needs fewer full delay searches on the head unit.
+    int steady = s->locked && s->matches == 7u && s->good >= TRUST_FRAMES;
+    if (++s->frame >= (steady ? 12 : 4) || onset || s->retry) {
+        s->frame = 0;
+        if (mm >= FRAME * 8 * 8) locate(s);
+        else s->pending = 0;
+    }
+    s->retry = onset;
     if (!s->locked) return -1;
 
     float x[FRAME + TAPS], predicted[FRAME];
     uint32_t start = s->aligned - FRAME - MAIN - 1;
     for (int i = 0; i < FRAME + TAPS; ++i) x[i] = s->play[(start + i) & MASK];
-    float rr = 0, rm = 0, mm = 0, pp = 0, pm = 0;
+    float rr = 0, rm = 0, pp = 0, pm = 0;
     for (int n = 0; n < FRAME; ++n) {
         float p = 0;
         for (int k = 0; k < TAPS; ++k) p += s->weights[k] * x[n+1+k];
         predicted[n] = p;
         float r = x[n+1+MAIN], m = pcm[n];
-        rr += r*r; rm += r*m; mm += m*m; pp += p*p; pm += p*m;
+        rr += r*r; rm += r*m; pp += p*p; pm += p*m;
     }
-    if (rr < FRAME * 32 * 32 || mm < FRAME * 8 * 8) return 0;
+    if (rr < FRAME * 32 * 32 || mm < FRAME * 8 * 8) {
+        s->matches = 0;
+        return 0;
+    }
     float coherent = correlation(pm, pp, mm);
+    if (pm > 0 && coherent > 0.8f && pp > FRAME * 16 * 16) {
+        if (s->good < TRUST_FRAMES) ++s->good;
+        s->retry = 0;
+    }
+    int trained = s->good >= TRUST_FRAMES;
+    s->matches = ((s->matches << 1) | (pm > 0 && coherent >= 0.04f)) & 7u;
 
-    // NLMS on pre-emphasized samples. Freeze the path during independent
-    // near-end speech. The estimate for this packet predates its training.
-    if (correlation(rm, rr, mm) > 0.15f || (pm > 0 && coherent > 0.5f)) {
+    // NLMS on pre-emphasized samples. The estimate for this packet predates its training.
+    // Once converged, a partial match is often the driver talking over
+    // the speaker. Keep cancelling but do not learn the driver's voice.
+    float direct = correlation(rm, rr, mm);
+    int learn = direct > (trained ? 0.65f : 0.15f) || (pm > 0 && coherent > (trained ? 0.86f : 0.5f));
+    if (learn) {
+        if (trained && coherent > 0.95f && pp > FRAME * 32 * 32 &&
+            pm > 0.4f * pp && pm <= 2.1f * pp && (pm < 0.85f * pp || pm > 1.15f * pp)) {
+            float gain = pm / pp;
+            for (int k = 0; k < TAPS; ++k) s->weights[k] *= gain;
+        }
         for (int i = FRAME + TAPS - 1; i > 0; --i) x[i] -= 0.85f * x[i-1];
         float norm = TAPS * 64 * 64;
         for (int k = 1; k < TAPS; ++k) norm += x[k] * x[k];
@@ -142,8 +236,14 @@ int call_echo_capture(CallEcho *s, int16_t *pcm) {
 
     // Only subtract a component that predicts the *current* mic signal.
     // Cap the projection at the energy-minimizing value. No voice gate.
-    if (pm <= 0 || coherent < 0.10f || pp < FRAME * 4 * 4) return 0;
-    float scale = pm > pp ? 1.0f : pm / pp;
+    if (pm <= 0 || pp < FRAME * 4 * 4) return 0;
+    // A weak match in one packet can be chance. Allow it only after
+    // three consecutive matches against an established path.
+    if (coherent < 0.10f && !(trained && s->matches == 7u)) return 0;
+    if (trained && coherent < 0.50f && (s->matches & 3u) != 3u) return 0;
+    if (trained && !learn) ++s->frozen;
+    float limit = trained && coherent > 0.90f ? 2.0f : 1.0f;
+    float scale = pm > limit * pp ? limit : pm / pp;
     for (int n = 0; n < FRAME; ++n) {
         float clean = pcm[n] - scale * predicted[n];
         pcm[n] = (int16_t)(clean > 32767 ? 32767 : clean < -32768 ? -32768 : clean);
@@ -191,5 +291,14 @@ JNIEXPORT jint JNICALL JNI_ECHO(capture)(JNIEnv *env, jclass type, jobject buffe
     int result = call_echo_capture(s, block);
     if (result > 0) (*env)->SetByteArrayRegion(env, pcm, 0, 2 * FRAME, (jbyte *)block);
     return result;
+}
+
+JNIEXPORT void JNICALL JNI_ECHO(stats)(JNIEnv *env, jclass type, jobject buffer, jintArray stats) {
+    (void)type;
+    CallEcho *s = state(env, buffer);
+    if (!s || !stats || (*env)->GetArrayLength(env, stats) != 3) return;
+    const jint values[] = { s->searches, s->reused, s->frozen };
+    (*env)->SetIntArrayRegion(env, stats, 0, 3, values);
+    s->searches = s->reused = s->frozen = 0;
 }
 #endif

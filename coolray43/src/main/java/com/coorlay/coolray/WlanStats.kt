@@ -16,6 +16,8 @@ internal class WlanStats(
     private val read: (String) -> String? = { path -> try { File(path).readText() } catch (_: Exception) { null } },
 ) {
     private var previous: Map<String, Long>? = null
+    // On H50 a separate p2p0 can still be active after the station left the SoftAP.
+    @Volatile var hotspotInterface: String? = null
     /** Interfaces counted in the last sample: wlan0 and the Wi-Fi Direct ones (p2p0, p2p-p2p0-N), or the group only. */
     private var interfaces = listOf<String>()
 
@@ -29,8 +31,13 @@ internal class WlanStats(
 
     /** One journal line with the deltas since the last call; null on the first call or when nothing is readable. */
     fun sample(): String? {
+        val oldInterfaces = interfaces
         val current = counters()
-        if (current.isEmpty()) return null
+        if (current.isEmpty() || oldInterfaces != interfaces) {
+            previous = current.takeIf { it.isNotEmpty() }
+            silentSamples = 0
+            return null
+        }
         val before = previous
         previous = current
         if (before == null) return null
@@ -48,9 +55,14 @@ internal class WlanStats(
     internal fun counters(): Map<String, Long> {
         val result = mutableMapOf<String, Long>()
         val seen = mutableListOf<String>()
+        val selected = hotspotInterface
         read("/proc/net/dev")?.lineSequence()?.forEach { line ->
             val name = line.substringBefore(':', "").trim()
-            if (if (groupOnly) !name.startsWith("p2p-") else name != "wlan0" && !name.startsWith("p2p")) return@forEach
+            when {
+                selected != null -> if (name != selected) return@forEach
+                groupOnly -> if (!name.startsWith("p2p-")) return@forEach
+                else -> if (name != "wlan0" && !name.startsWith("p2p")) return@forEach
+            }
             val v = line.substringAfter(':').trim().split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }
             if (v.size < 12) return@forEach
             seen += name

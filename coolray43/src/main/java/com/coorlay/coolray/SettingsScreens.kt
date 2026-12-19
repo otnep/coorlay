@@ -8,7 +8,9 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import com.coorlay.UiText.tr
+import com.coorlay.media.RingtoneVolume
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -16,7 +18,8 @@ import java.util.concurrent.Executors
  * Settings, journal and log-export screens of coorlay. The session itself stays in
  * [CoolrayActivity]; these panels reach it only through [Host].
  */
-internal class SettingsScreens(private val activity: Activity, private val host: Host, private val journal: ConnectionJournal) {
+internal class SettingsScreens(private val activity: Activity, private val host: Host, private val journal: ConnectionJournal,
+    private val ringtone: RingtoneVolume) {
     /** What the screens need from the running activity. */
     interface Host {
         val prefs: SharedPreferences
@@ -67,8 +70,8 @@ internal class SettingsScreens(private val activity: Activity, private val host:
     /** The settings sections, in menu order (2 × 2, agreed 2026-10-13). */
     private enum class Section(private val ruTitle: String, private val enTitle: String,
         private val ruDescription: String, private val enDescription: String, val symbol: Int) {
-        CONNECTION("Подключение", "Connection", "Экран CarPlay, автозапуск и сеть Wi-Fi",
-            "CarPlay display, autostart and Wi-Fi network", 2),
+        CONNECTION("Подключение", "Connection", "Экран, звонки, автозапуск и Wi-Fi",
+            "Display, calls, autostart and Wi-Fi", 2),
         PHONE("Bluetooth", "Bluetooth", "Выбор телефона и сопряжение", "Phone choice and pairing", 3),
         BACKGROUND("Фон", "Background", "Картинка главного экрана и меню", "Picture for the home screen and menus", 0),
         DIAGNOSTICS("Диагностика", "Diagnostics", "Журнал, сохранение лога и проверки", "Journal, log saving and checks", 4);
@@ -233,6 +236,45 @@ internal class SettingsScreens(private val activity: Activity, private val host:
         }
     }
 
+    private fun ringtoneControl(panel: CoorlayPanel, calls: LinearLayout) {
+        val title = tr("Громкость входящего звонка", "Incoming ringtone volume")
+        val header = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        val percent = java.text.NumberFormat.getPercentInstance()
+        val value = panel.label(percent.format(ringtone.percent / 100.0), 20f, true).apply { setTextColor(CoorlayStyle.BLUE) }
+        header.addView(panel.label(title, 20f, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(value)
+        calls.addView(header)
+        val step = 10
+        val slider = SeekBar(activity).apply {
+            contentDescription = title
+            max = RingtoneVolume.MAX / step
+            progress = ringtone.percent / step
+            keyProgressIncrement = 1
+        }
+        val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        val minus = panel.button("−") { slider.incrementProgressBy(-1) }.apply {
+            contentDescription = tr("Уменьшить громкость звонка", "Lower ringtone volume")
+        }
+        val plus = panel.button("+") { slider.incrementProgressBy(1) }.apply {
+            contentDescription = tr("Увеличить громкость звонка", "Raise ringtone volume")
+        }
+        row.addView(minus, LinearLayout.LayoutParams(dp(64), dp(52)))
+        row.addView(slider, LinearLayout.LayoutParams(0, dp(52), 1f))
+        row.addView(plus, LinearLayout.LayoutParams(dp(64), dp(52)))
+        calls.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10); bottomMargin = dp(6) })
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                ringtone.percent = progress * step
+                value.text = percent.format(ringtone.percent / 100.0)
+                host.prefs.edit().putInt(RINGTONE_PERCENT, ringtone.percent).apply()
+            }
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+        })
+        panel.note(calls, tr("100% — исходная громкость мелодии на канале звонка магнитолы. Музыка и голос собеседника не изменятся.",
+            "100% plays the original tone on the head unit’s ring channel. Music and call speech stay at their usual volume."))
+    }
+
     private fun connectionSettings(panel: CoorlayPanel) {
         // Firmware Wi-Fi diagnostics go to the journal; the form shows only the settings.
         journal.execute { ConnectionDiagnostics.wifi(activity.applicationContext).forEach { host.log(it, display = false) } }
@@ -242,6 +284,7 @@ internal class SettingsScreens(private val activity: Activity, private val host:
                 "Uses the full display and hides the bottom bar on supported head units. Applies on the next connection."))
 
         val calls = panel.section(tr("Звонки", "Calls"))
+        ringtoneControl(panel, calls)
         setting(panel, calls, CALL_ECHO, true, tr("Дополнительное эхоподавление", "Additional echo cancellation"),
             tr("Уменьшает возврат голоса собеседника через микрофон. Действует со следующего звонка.",
                 "Reduces the other caller’s voice returning through the microphone. Applies on the next call."))
@@ -539,6 +582,7 @@ internal const val CHOSEN_PHONE = "chosenPhone"
 /** Wireless attempts without a press; separate from autostart and off by default since 2026-10-11. */
 internal const val AUTO_WIRELESS = "autoWireless"
 internal const val CALL_ECHO = "callResidualEcho"
+internal const val RINGTONE_PERCENT = "ringtonePercent"
 /**
  * Stock H50 uses the hotspot. A saved choice always wins, including Wi-Fi Direct on modified units.
  */

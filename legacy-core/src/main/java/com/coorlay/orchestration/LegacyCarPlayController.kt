@@ -104,6 +104,7 @@ sealed class CarPlayStatus {
         val bssid: String,
         val address: String,
         val backend: String,
+        val interfaceName: String? = null,
     ) : CarPlayStatus()
     data object WaitingForPairedIphone : CarPlayStatus()
     data object ConnectingBluetooth : CarPlayStatus()
@@ -120,7 +121,9 @@ sealed class CarPlayStatus {
     data object AttachingNetwork : CarPlayStatus()
     data object RunningControl : CarPlayStatus()
     data object ControlEnded : CarPlayStatus()
-    data class Failed(val message: String, val wifiResetRequired: Boolean = false) : CarPlayStatus()
+    data class WaitingWireless(val stage: WirelessWait) : CarPlayStatus()
+    data class Failed(val message: String, val wifiResetRequired: Boolean = false,
+        val wirelessTimeout: WirelessWait? = null) : CarPlayStatus()
 }
 
 /** Only the Bluetooth bootstrap can go away while an AirPlay RECORD session remains live. */
@@ -165,6 +168,7 @@ class CarPlayController(
     private val vehicleStatusProvider: com.coorlay.transport.VehicleStatusProvider? = null,
     private val wirelessBluetoothFactory: (() -> WirelessBluetoothTransport)? = null,
     private val onBluetoothRelease: (stillReady: () -> Boolean) -> Unit = {},
+    private val watchHotspot: Boolean = false,
 ) : Closeable {
     init {
         require(!config.locationReportingEnabled || locationProvider != null) {
@@ -191,7 +195,7 @@ class CarPlayController(
         onDiagnostic = ::debugLog,
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val touchExecutor = Executors.newSingleThreadScheduledExecutor()
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hostId = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -249,9 +253,6 @@ class CarPlayController(
     @Volatile private var wirelessLocationRequest = Iap2LocationRequest()
     @Volatile private var vpnService: CarPlayVpnService? = null
     @Volatile private var vpnBound = false
-    // Set when the iPhone opens any AirPlay TCP connection after StartSession (FirstTcpWatchdog, DiPlay 0.2.15).
-    private val wirelessFirstTcpSeen = AtomicBoolean(false)
-    private val wirelessFirstTcpArmed = AtomicBoolean(false)
     private val wirelessGeneration = AtomicInteger(0)
     private val wirelessConnectionProof = WirelessConnectionProof<AirPlaySession>()
 
@@ -368,6 +369,16 @@ class CarPlayController(
     fun start() {
         synchronized(this) {
             if (closed) return
+            // Same worker as outgoing input. A still map, a clock packet or incoming audio
+            // is not a reason to interrupt playback or restart the hotspot.
+            if (watchHotspot) touchExecutor.scheduleWithFixedDelay({
+                val session = activeSession
+                if (!closed && session != null && session.touchLatency.requestRefresh(System.nanoTime()) &&
+                    activeSession === session && !closed) {
+                    val sent = session.sendCommand(mapOf("type" to "forceKeyFrame"))
+                    debugLog("H50 video: no main frame after touch, requested keyframe sent=$sent")
+                }
+            }, 1, 1, TimeUnit.SECONDS)
         }
         videoListener?.let { listener ->
             videoGate = VideoInCarGate(listener::readParked) { allowed ->
@@ -950,8 +961,6 @@ class CarPlayController(
     private fun startWireless() {
         availabilityPollGeneration.incrementAndGet()
         phase = Phase.WIRELESS
-        wirelessFirstTcpSeen.set(false)
-        wirelessFirstTcpArmed.set(false)
         onStatus(CarPlayStatus.StartingHotspot)
         val generation = wirelessGeneration.incrementAndGet()
         executor.execute {
@@ -974,6 +983,19 @@ class CarPlayController(
     }
 
     private fun runWireless(generation: Int) {
+        val startup = WirelessStartup(
+            watchHotspot, schedule = { delay, task -> mainHandler.postDelayed(task, delay) },
+            waiting = { if (!isStaleWirelessRun(generation)) onStatus(CarPlayStatus.WaitingWireless(it)) },
+            timeout = { stage ->
+                // Invalidate RFCOMM callbacks before the owner tears down the session. Otherwise
+                // the EOF caused by closing the socket can replace the actual timeout in the UI.
+                if (!closed && phase == Phase.WIRELESS && wirelessGeneration.compareAndSet(generation, generation + 1)) {
+                    val reason = "${stage.failure} (${stage.seconds} s)"
+                    debugLog("wireless timeout stage=$stage: $reason")
+                    onStatus(CarPlayStatus.Failed(reason, wirelessTimeout = stage))
+                }
+            },
+        )
         try {
             debugLog("wireless bring-up generation=$generation starting")
             closeWirelessStack()
@@ -1052,6 +1074,7 @@ class CarPlayController(
                     bssid = deviceIdentifier,
                     address = hostAddressText,
                     backend = hotspotInfo.backend.label,
+                    interfaceName = hotspotInfo.interfaceName,
                 ),
             )
             onStatus(CarPlayStatus.WaitingForPairedIphone)
@@ -1075,7 +1098,7 @@ class CarPlayController(
                     identity = identity,
                     pairings = pairings,
                     mfi = mfi,
-                    listener = wirelessSessionListener(generation),
+                    listener = wirelessSessionListener(generation, startup),
                     media = media,
                     diagnostic = ::debugLog,
                 )
@@ -1228,7 +1251,10 @@ class CarPlayController(
                     onIncoming = ::onRouteFrame,
                     onProgress = { message ->
                         debugLog(message)
-                        if (message == START_SESSION_PROGRESS) armWirelessFirstTcpWatchdog(generation)
+                        when (message) {
+                            "iap2 tx=0x5703 accessory-wifi-configuration" -> startup.configured()
+                            START_SESSION_PROGRESS -> startup.started()
+                        }
                     },
                 )
                 debugLog("wireless RFCOMM terminal=${result.terminal} iap2State=${result.stage} " +
@@ -1247,6 +1273,7 @@ class CarPlayController(
                     }
             }
         } catch (error: Throwable) {
+            startup.stop()
             if (closed || generation != wirelessGeneration.get()) {
                 return
             }
@@ -1347,10 +1374,10 @@ class CarPlayController(
         }
     }
 
-    private fun wirelessSessionListener(generation: Int): AirPlaySessionListener =
+    private fun wirelessSessionListener(generation: Int, startup: WirelessStartup): AirPlaySessionListener =
         object : AirPlaySessionListener by sessionListener {
             override fun onConnectionAccepted() {
-                if (!isStaleWirelessRun(generation)) wirelessFirstTcpSeen.set(true)
+                if (!isStaleWirelessRun(generation)) startup.accepted()
             }
 
             override fun onSessionActive(session: AirPlaySession) {
@@ -1377,6 +1404,7 @@ class CarPlayController(
 
             override fun onVideoFrameRendered(session: AirPlaySession) {
                 if (isStaleWirelessRun(generation) || activeSession !== session) return
+                startup.stop()
                 wirelessConnectionProof.rendered(generation, session)
                 maybeCompleteWirelessHandoff(generation, session)
             }
@@ -1407,41 +1435,6 @@ class CarPlayController(
         if (wirelessConnectionProof.takePowerOff(generation, session)) {
             mainHandler.post { if (ready()) onBluetoothRelease(::ready) }
         }
-    }
-
-    /**
-     * After StartSession the iPhone joins the hotspot and connects to AirPlay within ~10 s. If no TCP
-     * connection arrives in [WIRELESS_FIRST_TCP_TIMEOUT_MILLIS], the attempt ends as a failure so the
-     * automatic retry starts over, instead of waiting on the Bluetooth control loop for minutes.
-     */
-    private fun armWirelessFirstTcpWatchdog(generation: Int) {
-        if (!wirelessFirstTcpArmed.compareAndSet(false, true)) return
-        mainHandler.postDelayed(
-            {
-                if (closed || phase != Phase.WIRELESS || generation != wirelessGeneration.get() ||
-                    wirelessFirstTcpSeen.get()
-                ) {
-                    return@postDelayed
-                }
-                debugLog("wireless: no AirPlay TCP connection ${WIRELESS_FIRST_TCP_TIMEOUT_MILLIS / 1000} s after StartSession")
-                Thread(
-                    {
-                        if (closed || phase != Phase.WIRELESS || generation != wirelessGeneration.get() ||
-                            wirelessFirstTcpSeen.get()
-                        ) {
-                            return@Thread
-                        }
-                        closeWirelessStack()
-                        fail(IOException("The iPhone did not connect to AirPlay after StartSession"))
-                    },
-                    "coorlay-wireless-first-tcp-timeout",
-                ).apply {
-                    isDaemon = true
-                    start()
-                }
-            },
-            WIRELESS_FIRST_TCP_TIMEOUT_MILLIS,
-        )
     }
 
     private fun armWirelessHandoffWatchdog(generation: Int, session: AirPlaySession) {
@@ -1777,7 +1770,7 @@ class CarPlayController(
         var ncmOwnedLocally = true
         try {
             if (closed) return
-            val mux = Iap2UsbMuxHost.open(usbSession)
+            val mux = Iap2UsbMuxHost.open(usbSession, onDiagnostic = ::debugLog)
             this.mux = mux
             debugLog("wired USBMUX host opened")
             val pairingClient = LockdownPairingClient(mux)
@@ -2037,8 +2030,6 @@ class CarPlayController(
         if (activeHotspot != null) closeBestEffort("wireless hotspot") { activeHotspot.close() }
         wirelessIdentification = null
         wirelessAirPlayEndpoint = null
-        wirelessFirstTcpSeen.set(false)
-        wirelessFirstTcpArmed.set(false)
 
         if (service != null) closeBestEffort("AirPlay service") { service.detach() }
     }
@@ -2346,6 +2337,7 @@ class CarPlayController(
             "STEP iap2/wired: wired iAP2 control loop running"
         CarPlayStatus.ControlEnded ->
             "STEP control/end: the control window ended"
+        is CarPlayStatus.WaitingWireless -> "STEP wireless/wait: $stage timeout=${stage.seconds}s"
         is CarPlayStatus.Failed ->
             "ERROR $message"
     }
@@ -2362,7 +2354,6 @@ class CarPlayController(
         private const val PERMISSION_POLL_TIMEOUT_MILLIS = 120_000L
         private const val DEVICE_AVAILABILITY_POLL_INTERVAL_MILLIS = 2_000L
         private const val WIRELESS_HANDOFF_TIMEOUT_MILLIS = 45_000L
-        private const val WIRELESS_FIRST_TCP_TIMEOUT_MILLIS = 30_000L
         private const val START_SESSION_PROGRESS = "iap2 tx=0x4301 carplay-start-session"
         private const val RFCOMM_CONNECT_TIMEOUT_MILLIS = 15_000L
         private const val MDNS_PORT = 5353

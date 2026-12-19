@@ -40,6 +40,28 @@ p2p-p2p0-0: ${p2p * 1024} $p2p 0 0 0 0 0 0 0 0 0 0 0 0 0 0
         assertEquals(1, stats.silentSamples)
     }
 
+    @Test fun unrelatedP2pTrafficCannotKeepAFrozenHotspotSessionAlive() {
+        var rx = 10
+        var other = 0
+        var available = true
+        val stats = WlanStats { path ->
+            if (path == "/proc/net/dev" && available) dev(rx.toLong(), 0) +
+                "\np2p0: 0 ${++other} 0 0 0 0 0 0 0 0 0 0 0 0 0 0" else null
+        }
+        stats.sample()
+        stats.hotspotInterface = "wlan0"
+        assertNull(stats.sample())
+        repeat(2) { stats.sample() }
+        assertEquals(2, stats.silentSamples)
+        rx++
+        stats.sample()
+        assertEquals(0, stats.silentSamples)
+        stats.sample()
+        available = false
+        assertNull(stats.sample())
+        assertEquals(0, stats.silentSamples)
+    }
+
     @Test fun wifiDirectSessionCountsOnlyTheGroup() {
         fun devAll(other: Long, group: Long) = """
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed

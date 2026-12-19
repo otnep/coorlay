@@ -23,19 +23,26 @@ class AndroidMediaSink(context: Context, private val width: Int = 1920, private 
     onMusicFocusLost: () -> Unit = {}, onMusicFocusRegained: () -> Unit = {},
     /** Smooth video: show main-screen frames at the iPhone's frame times plus a self-adjusting delay. */
     private val smoothVideo: Boolean = false,
-    private val callEchoEnabled: () -> Boolean = { false }) : MediaSink, Closeable {
+    private val callEchoEnabled: () -> Boolean = { false },
+    ringtoneVolume: RingtoneVolume = RingtoneVolume()) : MediaSink, Closeable {
     private val video = ConcurrentHashMap<Int, LegacyVideoDecoder>()
     private val audio = ConcurrentHashMap<AudioStreamId, LegacyAudioRenderer>()
     private val microphones = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
     private val diagnostics = ConcurrentHashMap<Int, (String) -> Unit>()
     private val recovery = ConcurrentHashMap<Int, () -> Unit>()
-    private val focus = LegacyAudioFocus(context, report, onMusicFocusLost, onMusicFocusRegained)
+    private val focus = LegacyAudioFocus(context, report, onMusicFocusLost, onMusicFocusRegained, ringtoneVolume)
+    fun setCallPhase(phase: CarPlayCallState.Phase?) {
+        focus.ringing = phase == CarPlayCallState.Phase.RINGING
+    }
     @Volatile private var surface: Surface? = null
     fun setSurface(value: Surface?) {
         surface = value
         video.values.forEach { it.surface(value) }
     }
     override fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) { recovery[type] = handler }
+    override fun onTouchLatency(latencyNs: Long, maxSendNs: Long) {
+        video[MAIN_SCREEN_TYPE]?.touchLatency(latencyNs, maxSendNs)
+    }
     override fun setVideoDiagnosticHandler(type: Int, handler: (String) -> Unit) { diagnostics[type] = handler }
     override fun onVideoCodec(type: Int, codec: VideoCodec) {
         require(codec == VideoCodec.H264) { "This head unit advertises H.264 only" }
@@ -83,7 +90,7 @@ class AndroidMediaSink(context: Context, private val width: Int = 1920, private 
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) = synchronized(audio) {
         val playback = audio[id]
         if (playback == null && config.audioType != "telephony") return
-        val mic = MicrophoneUplink(config, report, playback?.call ?: newCall(config.audioType))
+        val mic = MicrophoneUplink(config, report, playback?.call ?: newCall(config.audioType), focus::audioMode)
         microphones.put(id, mic)?.close()
         mic.start()
     }
@@ -155,10 +162,11 @@ private class LegacyVideoDecoder(surface: Surface?, private val width: Int, priv
     private val worker = Thread({ run() }, "coolray-h264").apply { isDaemon = true; priority = Thread.MAX_PRIORITY; start() }
     fun surface(value: Surface?) { jobs.offer(VideoJob.SurfaceChanged(value)) }
     fun configure(bytes: ByteArray) { jobs.offer(VideoJob.Config(VideoCodec.H264, bytes.copyOf())) }
+    fun touchLatency(latencyNs: Long, maxSendNs: Long) = stats.onTouchLatency(latencyNs, maxSendNs)
     // Not copied: up to ~1 MB/s of garbage, and Dalvik GC_FOR_ALLOC pauses stall audio and video alike.
     fun frame(bytes: ByteArray, senderNanos: Long = 0L, arrivalNanos: Long = 0L, length: Int = bytes.size,
         recycle: ((ByteArray) -> Unit)? = null) {
-        stats.onReceived(length)
+        stats.onReceived(length, senderNanos, arrivalNanos)
         jobs.offer(VideoJob.Frame(bytes, senderNanos = senderNanos, arrivalNanos = arrivalNanos, length = length, recycle = recycle))
     }
     private fun run() {
@@ -413,8 +421,10 @@ private class LegacyVideoDecoder(surface: Surface?, private val width: Int, priv
  * is asked to pause; focus is reclaimed only when the phone plays audible music again.
  */
 internal class LegacyAudioFocus(context: Context, private val report: (String) -> Unit,
-    private val onLost: () -> Unit, private val onRegained: () -> Unit) {
+    private val onLost: () -> Unit, private val onRegained: () -> Unit,
+    val ringtoneVolume: RingtoneVolume = RingtoneVolume()) {
     private val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    fun audioMode(): Int = manager.mode
     /** Track → whether it carries music (muted while another source owns the speakers). */
     private val tracks = mutableMapOf<AudioTrack, Boolean>()
     private var focusState = AudioManager.AUDIOFOCUS_GAIN
@@ -424,6 +434,20 @@ internal class LegacyAudioFocus(context: Context, private val report: (String) -
     @Volatile var parked = false
         private set
     private val listener = AudioManager.OnAudioFocusChangeListener { event -> change(event) }
+    @Volatile var ringing = false
+    // The stock phone uses temporary focus on stream 2. A separate listener preserves the
+    // music focus entry below it, even when the last alert and the next one briefly overlap.
+    private val ringTracks = mutableSetOf<AudioTrack>()
+    private val ringListener = AudioManager.OnAudioFocusChangeListener { event ->
+        synchronized(this) {
+            val level = when (event) {
+                AudioManager.AUDIOFOCUS_GAIN -> 1f
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> .2f
+                else -> 0f
+            }
+            ringTracks.forEach { track -> runCatching { track.setStereoVolume(level, level) } }
+        }
+    }
 
     private var closed = false
 
@@ -457,18 +481,38 @@ internal class LegacyAudioFocus(context: Context, private val report: (String) -
         else -> 1f
     }
 
-    @Synchronized fun acquire(track: AudioTrack, music: Boolean) {
+    @Synchronized fun acquire(track: AudioTrack, music: Boolean, stream: Int = AudioManager.STREAM_MUSIC) {
         if (closed) return // A renderer starting after the session closed must not take focus.
+        if (stream == AudioManager.STREAM_RING) {
+            if (ringTracks.isEmpty()) {
+                val granted = runCatching {
+                    manager.requestAudioFocus(ringListener, AudioManager.STREAM_RING, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                }.getOrNull() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                report("CALL ringtone stream=RING volume=${ringtoneVolume.percent}% focus=$granted")
+            }
+            ringTracks.add(track)
+            return
+        }
         // While parked, navigation prompts and calls still play; music waits for a reclaim.
-        if (!holding && !parked) request()
+        if (!holding && !parked && ringTracks.isEmpty()) request()
         tracks[track] = music
         applyVolume(track, music)
     }
 
     @Synchronized fun release(track: AudioTrack) {
+        if (ringTracks.remove(track) && ringTracks.isEmpty()) {
+            releaseRingFocus()
+            // A conversation or music may start before the last alert worker exits.
+            if (!closed && !holding && !parked && tracks.isNotEmpty()) request()
+        }
         // Focus stays held while the session lives: a paused iPhone tears its stream down, and
         // abandoning here handed the speakers straight back to the OEM radio. [close] releases it.
         tracks.remove(track)
+    }
+
+    private fun releaseRingFocus() {
+        runCatching { manager.abandonAudioFocus(ringListener) }
+        ringTracks.clear()
     }
 
     /** Music from the phone became audible again: the driver chose CarPlay music once more. */
@@ -502,6 +546,7 @@ internal class LegacyAudioFocus(context: Context, private val report: (String) -
     @Synchronized fun close() {
         closed = true
         parked = false
+        if (ringTracks.isNotEmpty()) releaseRingFocus()
         tracks.clear()
         if (holding) {
             manager.abandonAudioFocus(listener)
@@ -556,6 +601,10 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
     private val callPlaybackReady = call?.ready
     /** Music streams yield to other sources; prompts, Siri and calls keep playing. */
     private val music = format.payloadType == 102 || format.audioType == "media"
+    // iAP2 reports RINGING before the iPhone's main alert in the recorded USB and Wi-Fi calls.
+    // The same audio type also carries unrelated chimes, including one just after answering.
+    private val alert = format.payloadType == 100 && format.audioType == "alert"
+    private var ringtone = false
     @Volatile private var running = true
     @Volatile private var track: AudioTrack? = null
     private var codec: MediaCodec? = null
@@ -651,8 +700,8 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
         statsConcealed = 0; statsDropped = 0; statsRebuffers = 0; statsSquares = 0.0; statsSamples = 0; statsPeak = 0
     }
     private fun dbfs(value: Double) = if (value <= 0.0) -99.0 else 20 * Math.log10(value / 32768.0)
-    private fun measure(bytes: ByteArray, start: Int, length: Int) {
-        var squares = 0.0; var peak = statsPeak
+    private fun measure(bytes: ByteArray, start: Int, length: Int): Int {
+        var squares = 0.0; var peak = 0
         var cursor = start
         val end = start + length
         while (cursor + 1 < end) {
@@ -661,7 +710,40 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
             if (sample > peak) peak = sample else if (-sample > peak) peak = -sample
             cursor += 2
         }
-        statsSquares += squares; statsSamples += length / 2; statsPeak = peak
+        statsSquares += squares; statsSamples += length / 2; statsPeak = maxOf(statsPeak, peak)
+        return peak
+    }
+    private fun openOutput(channels: Int, bufferBytes: Int): AudioTrack {
+        fun create(stream: Int): AudioTrack {
+            val audio = AudioTrack(stream, rate, channels, PcmFormat.ENCODING_PCM_16BIT,
+                bufferBytes, AudioTrack.MODE_STREAM)
+            if (audio.state != AudioTrack.STATE_INITIALIZED) {
+                audio.release()
+                error("AudioTrack did not initialize")
+            }
+            return audio
+        }
+        var stream = if (ringtone) AudioManager.STREAM_RING else AudioManager.STREAM_MUSIC
+        val audio = try { create(stream) } catch (error: RuntimeException) {
+            if (!ringtone) throw error
+            report("CALL ringtone stream=MUSIC fallback=${error.javaClass.simpleName}")
+            stream = AudioManager.STREAM_MUSIC
+            create(stream)
+        }
+        track = audio
+        focus.acquire(audio, music, stream)
+        return audio
+    }
+    private fun releaseOutput() {
+        val audio = track ?: return
+        track = null
+        if (alert) {
+            runCatching { audio.pause() }
+            runCatching { audio.flush() }
+        }
+        focus.release(audio)
+        runCatching { audio.stop() }
+        runCatching { audio.release() }
     }
     private fun run() {
         val startedNs = System.nanoTime()
@@ -674,11 +756,8 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
             // A 700 ms voice track then misses the call microphone's 500 ms startup window.
             val bufferBytes = if (callPlaybackReady != null) maxOf(minimum, bytesFor(maxMs))
                 else maxOf(minimum * 2, bytesFor((if (rebuffering) maxMs else targetMs) + 200))
-            val audio = AudioTrack(AudioManager.STREAM_MUSIC, rate, channels, PcmFormat.ENCODING_PCM_16BIT,
-                bufferBytes, AudioTrack.MODE_STREAM)
-            track = audio
-            check(audio.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack did not initialize" }
-            focus.acquire(audio, music)
+            ringtone = alert && focus.ringing
+            var audio = openOutput(channels, bufferBytes)
             if (format.codec == AudioCodecKind.AAC_LC) {
                 val mediaFormat = MediaFormat.createAudioFormat("audio/mp4a-latm", format.sampleRate, format.channels)
                 mediaFormat.setInteger(MediaFormat.KEY_IS_ADTS, 1)
@@ -697,6 +776,20 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
                 "$rate Hz, ${format.channels} channels, prebuffer=${targetMs}ms$callBuffer")
             while (running) {
                 val packet = packets.poll(10, TimeUnit.MILLISECONDS)
+                if (alert) {
+                    // iAP2 and RTP can arrive in either order. Drop queued PCM on a phase change
+                    // and reopen only the output, keeping Opus/AAC state and the RTP clock intact.
+                    val ringNow = focus.ringing
+                    if (ringNow != ringtone) {
+                        releaseOutput()
+                        ringtone = ringNow
+                        playing = false; pendingBytes = 0; framesWritten = 0; dryAtNs = 0
+                    }
+                    if (track == null) {
+                        if (packet == null || !running) continue
+                        audio = openOutput(channels, bufferBytes)
+                    }
+                }
                 val now = System.nanoTime()
                 if (packet != null) {
                     lastTakenNs = now
@@ -771,8 +864,7 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
             runCatching { reportStatsIfDue(final = true) }
             opus?.close()
             val old = codec; codec = null; runCatching { old?.stop() }; runCatching { old?.release() }
-            track?.let { focus.release(it); runCatching { it.stop() }; runCatching { it.release() } }
-            track = null
+            releaseOutput()
         }
     }
     private fun drain() {
@@ -796,7 +888,8 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
     }
     private fun write(bytes: ByteArray, start: Int, length: Int) {
         if (music && focus.parked && pcmAudible(bytes, length, offset = start)) focus.musicAudible()
-        measure(bytes, start, length)
+        val peak = measure(bytes, start, length)
+        if (ringtone) focus.ringtoneVolume.apply(bytes, start, length, peak)
         leveler?.process(bytes, start, length)
         val started = System.nanoTime()
         val end = start + length

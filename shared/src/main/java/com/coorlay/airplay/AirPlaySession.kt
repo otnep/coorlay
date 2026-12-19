@@ -88,6 +88,7 @@ class AirPlaySession(
     private var clusterStreamSetups = 0
 
     private val closed = AtomicBoolean(false)
+    internal val touchLatency = com.coorlay.media.TouchLatencyProbe()
     private val notified = AtomicBoolean(false)
     private var eventServer: ServerSocket? = null
     @Volatile private var eventSocket: Socket? = null
@@ -210,7 +211,7 @@ class AirPlaySession(
         val report = AirPlayHid.touchReport(scaled)
         val sendStartNs = System.nanoTime()
         val sent = sendHidReport(AirPlayHid.TOUCH_HID_UID, report)
-        if (sent) com.coorlay.media.TouchLatencyProbe.onTouchSent(sendStartNs, System.nanoTime() - sendStartNs)
+        if (sent) touchLatency.onTouchSent(sendStartNs, System.nanoTime() - sendStartNs)
         if (sent && firstTouchSendLogged.compareAndSet(false, true)) {
             val first = scaled.firstOrNull()
             Log.i(

@@ -38,7 +38,7 @@ def reduction(before, after):
     return 10 * np.log10((energy(before) + 1) / (energy(after) + 1))
 
 
-def run(play, mic, pause=None):
+def run(play, mic, pause=None, gap=None):
     state = ct.create_string_buffer(lib.call_echo_size())
     out = mic.copy()
     offsets = []
@@ -47,7 +47,9 @@ def run(play, mic, pause=None):
         # Android can accept multiple PCM writes between consecutive mic reads.
         if i % (3*FRAME) == 0 and (pause is None or i < pause):
             end = min(i+3*FRAME, len(play))
-            if end > pos:
+            if gap and gap[0] <= i < gap[1]:
+                pos = end
+            elif end > pos:
                 lib.call_echo_render(state, play[pos:end], end-pos)
                 pos = end
         offsets.append(lib.call_echo_capture(state, out[i:i+FRAME]))
@@ -78,7 +80,53 @@ class EchoTest(unittest.TestCase):
         db = reduction(leak[active], out[active]-voice[active])
         print(f"double talk, local voice gain {gain:.3f}, echo reduction {db:.1f} dB")
         self.assertTrue(.95 <= gain <= 1.05)
-        self.assertGreater(db, 2)
+        self.assertGreater(db, 8)
+
+    def test_first_syllable_after_pause_and_delay_change(self):
+        play = signal(13)
+        play[2*RATE:3*RATE] = 0
+        noise = np.random.default_rng(77).normal(0, 60, len(play)).astype(np.int16)
+        for delta in (-960, -4, 4, 960):
+            with self.subTest(delta=delta):
+                delay = 3164 + delta
+                leak = echo(play, 3164)
+                leak[3*RATE:] = echo(play, delay)[3*RATE:]
+                out, _ = run(play, leak + noise)
+                start = 3*RATE + delay
+                onset = slice(start, start + 4*FRAME)
+                self.assertGreater(reduction(leak[onset], out[onset]-noise[onset]), 8)
+
+    def test_playout_gap_does_not_splice_two_words_together(self):
+        play = signal(31)
+        gap = (90*FRAME, 150*FRAME)
+        play[gap[0]:gap[1]] = 0
+        leak = echo(play, 3120)
+        voice = np.zeros_like(play)
+        driver = slice(gap[0]+4000, gap[1])
+        voice[driver] = signal(42)[driver]
+        out, _ = run(play, leak + voice, gap=gap)
+        np.testing.assert_array_equal(out[driver], voice[driver])
+        onset = slice(gap[1]+3120, gap[1]+3120+4*FRAME)
+        self.assertGreater(reduction(leak[onset], out[onset]), 8)
+
+    def test_gain_jump_after_silence_does_not_require_relearning_the_path(self):
+        play = signal(40)
+        play[2*RATE:3*RATE] = 0
+        leak = echo(play, 3164)
+        leak[3*RATE:] *= 2
+        out, _ = run(play, leak)
+        onset = slice(3*RATE+3164, 3*RATE+3164+4*FRAME)
+        self.assertGreater(reduction(leak[onset], out[onset]), 18)
+
+    def test_driver_only_after_echo_disappears_even_while_speaker_keeps_playing(self):
+        play = signal(7)
+        play[2*RATE:3*RATE] = 0
+        mic = echo(play, 3164)
+        voice = (signal(42) * .32).astype(np.int16)
+        start = 3*RATE + 3164
+        mic[start:] = voice[start:]
+        out, _ = run(play, mic)
+        self.assertGreater(reduction(voice[start:], out[start:]-voice[start:]), 32)
 
     def test_near_speech_and_no_reference_are_unchanged(self):
         voice = signal(13)

@@ -24,6 +24,8 @@ internal class MicrophoneUplink(
     private val config: MicrophoneConfig,
     private val report: (String) -> Unit,
     val call: CallPlayback?,
+    private val audioMode: () -> Int? = { null },
+    private val captureClock: () -> Long = System::nanoTime,
 ) : Closeable {
     private val callPlaybackReady = call?.ready
     private var residualEcho: CallEcho? = null
@@ -40,6 +42,8 @@ internal class MicrophoneUplink(
     // Capture thread only, reused for every 20 ms packet: a new cipher and six arrays per packet (two more when
     // resampling a wired PCM stream) kept Dalvik's GC busy through every CarPlay call and Siri reply.
     private val sealer = MicrophonePacketizer.PacketSealer(config.key, config.payloadType)
+    // The stream and key survive AudioRecord replacement. Never reuse a packet nonce.
+    private val counters = MicrophoneCounters()
     private val datagram = DatagramPacket(ByteArray(0), 0, config.host, config.port)
     private var wirePcm = ByteArray(0)
 
@@ -74,16 +78,10 @@ internal class MicrophoneUplink(
     }
 
     private fun openAndCapture() {
-        val channelMask = if (config.channels >= 2) {
-            AndroidAudioFormat.CHANNEL_IN_STEREO
-        } else {
-            AndroidAudioFormat.CHANNEL_IN_MONO
-        }
         if (config.codec != AudioCodecKind.LPCM && config.codec != AudioCodecKind.OPUS) {
             fail("unsupported codec ${config.codec}")
             return
         }
-        val opusStream = config.codec == AudioCodecKind.OPUS
         val preferredSource = when (config.audioType) {
             "telephony" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
             "speechrecognition" -> MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -91,15 +89,52 @@ internal class MicrophoneUplink(
         }
         // The Coolray primary input (AUDIO_DEVICE_IN_BUILTIN_MIC) accepts only 8/16 kHz, while the
         // phone negotiates 48 kHz voice; capture at a rate the HAL opens and resample up.
-        val rates = listOf(config.sampleRate, 16_000, 8_000).distinct()
-        val sources = listOf(preferredSource, MediaRecorder.AudioSource.MIC).distinct()
-        var nextRecorder: AudioRecord? = null
-        var captureRate = 0
-        var captureSource = 0
+        var rates = listOf(config.sampleRate, 16_000, 8_000).distinct()
+        var sources = listOf(preferredSource, MediaRecorder.AudioSource.MIC).distinct()
+        val stream = DatagramSocket(null).apply {
+            reuseAddress = true
+            try { bind(com.coorlay.airplay.airPlaySocketAddress()) } catch (error: Exception) {
+                close()
+                throw error
+            }
+        }
+        socket = stream
+        var rebuilds = 0
+        while (!closed) {
+            val current = openRecorder(sources, rates) ?: return
+            recorder = current
+            val rate = current.sampleRate
+            val reason = record(current, stream, rebuilds) ?: return
+            if (closed) return
+            if (rebuilds >= MAX_REBUILDS) {
+                fail("capture recovery exhausted: $reason")
+                return
+            }
+            // Geely's call route can mute other sources. Keep the source that opened and
+            // try the HAL's native rates, retaining the old rate if the new one is rejected.
+            val target = when {
+                rate > 16_000 -> 16_000
+                rate == 16_000 && reason == "slow-capture" -> 8_000
+                else -> rate
+            }
+            rates = listOf(target, rate).distinct()
+            sources = listOf(current.audioSource)
+            rebuilds++
+            report("CALL microphone rebuild=$rebuilds reason=$reason rate=$rate target=$target")
+            releaseRecorder()
+        }
+    }
+
+    private fun openRecorder(sources: List<Int>, rates: List<Int>): AudioRecord? {
+        val channelMask = if (config.channels >= 2) {
+            AndroidAudioFormat.CHANNEL_IN_STEREO
+        } else {
+            AndroidAudioFormat.CHANNEL_IN_MONO
+        }
         val attempts = ArrayList<String>()
-        search@ for (source in sources) {
+        for (source in sources) {
             for (rate in rates) {
-                if (closed) return
+                if (closed) return null
                 val minBuffer = AudioRecord.getMinBufferSize(rate, channelMask, AndroidAudioFormat.ENCODING_PCM_16BIT)
                 if (minBuffer <= 0) {
                     attempts += "src=$source rate=$rate minBuffer=$minBuffer"
@@ -111,7 +146,7 @@ internal class MicrophoneUplink(
                     AudioRecord(source, rate, channelMask, AndroidAudioFormat.ENCODING_PCM_16BIT, bufferSize)
                 } catch (_: SecurityException) {
                     fail("permission denied")
-                    return
+                    return null
                 } catch (error: Exception) {
                     attempts += "src=$source rate=$rate error=${error.message}"
                     continue
@@ -121,26 +156,26 @@ internal class MicrophoneUplink(
                     candidate.release()
                     continue
                 }
-                nextRecorder = candidate
-                captureRate = rate
-                captureSource = source
-                break@search
+                return candidate
             }
         }
-        if (nextRecorder == null) {
-            fail("no capture configuration: ${attempts.joinToString("; ")}")
-            return
-        }
-        recorder = nextRecorder
+        fail("no capture configuration: ${attempts.joinToString("; ")}")
+        return null
+    }
+
+    /** A non-null reason asks the capture thread to retire this recorder and start a fresh one. */
+    private fun record(nextRecorder: AudioRecord, stream: DatagramSocket, rebuilds: Int): String? {
+        val captureRate = nextRecorder.sampleRate
+        val captureSource = nextRecorder.audioSource
         val status: String
-        if (opusStream) {
+        if (config.codec == AudioCodecKind.OPUS) {
             // Opus takes the 16 kHz capture as is; no resampling to 48 kHz on this CPU.
             val encoderRate = if (SoftwareOpusEncoder.supportsRate(captureRate)) captureRate else config.sampleRate
             val encoder = try {
                 SoftwareOpusEncoder(encoderRate, config.bitrate ?: DEFAULT_OPUS_BITRATE)
             } catch (error: Throwable) {
                 fail("software Opus encoder unavailable: ${error.javaClass.simpleName}: ${error.message}")
-                return
+                return null
             }
             opus = encoder
             frameBytes = encoder.frameBytes
@@ -163,26 +198,11 @@ internal class MicrophoneUplink(
                 report("CALL residual echo ready: 16000 Hz mono")
             } else report("CALL residual echo bypass: rate=$captureRate channels=${config.channels} bytes=$frameBytes")
         }
-        val nextSocket = try {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                try { bind(com.coorlay.airplay.airPlaySocketAddress()) } catch (error: Exception) {
-                    close()
-                    throw error
-                }
-            }
-        } catch (error: Exception) {
-            Log.e(TAG, "microphone socket creation failed", error)
-            fail("socket creation failed: ${error.message}")
-            return
-        }
-
-        socket = nextSocket
         if (config.audioType == "telephony") {
             report("CALL platform AEC: " + configureCallEchoCanceler(nextRecorder.audioSessionId))
         }
         synchronized(this) {
-            if (closed) return
+            if (closed) return null
             nextRecorder.startRecording()
         }
         Log.i(
@@ -191,7 +211,7 @@ internal class MicrophoneUplink(
                 "channels=${config.channels} frameMs=${config.frameMillis} port=${config.port}",
         )
         report("Microphone: $status")
-        capture(nextRecorder, nextSocket)
+        return capture(nextRecorder, stream, rebuilds)
     }
 
     private fun configureCallEchoCanceler(sessionId: Int): String {
@@ -212,18 +232,49 @@ internal class MicrophoneUplink(
         report("Microphone unavailable: $reason")
     }
 
-    private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
+    private fun capture(recorder: AudioRecord, socket: DatagramSocket, rebuilds: Int): String? {
         val frame = ByteArray(frameBytes)
         val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
-        val counters = MicrophoneCounters()
+        // Check real input bytes before Opus, resampling or echo cancellation (DiPlay #1368).
+        val isCall = config.audioType == "telephony"
+        var check = if (isCall) MicrophoneCaptureCheck(recorder.sampleRate.toLong() * config.channels * 2) else null
+        var silentWindows = 0
+        var emptySince: Long? = null
         var filled = 0
         while (!closed) {
             val count = recorder.read(readBuffer, 0, readBuffer.size)
+            if (closed) return null
             if (count < 0) {
-                if (!closed) fail("read failed code=$count")
-                return
+                if (isCall) return "read-error-$count"
+                fail("read failed code=$count")
+                return null
             }
-            if (count == 0) continue
+            if (count == 0) {
+                val now = captureClock()
+                val start = emptySince ?: now
+                emptySince = start
+                if (isCall && now - start >= EMPTY_READ_NS) return "no-data"
+                Thread.sleep(10)
+                continue
+            }
+            emptySince = null
+            val result = check?.read(readBuffer, count, captureClock(), audioMode)
+            if (result != null) {
+                val verdict = result.verdict
+                report("CALL capture check: rate=${recorder.sampleRate} realtime=${result.realtimePercent}% " +
+                    "peak=${result.peak} mode=${result.audioMode} verdict=${verdict.label}")
+                // A healthy recorder may start with all-zero PCM. Give it three complete
+                // windows before the first rebuild. A single nonzero sample rules out silence.
+                val waitForSound = verdict == MicrophoneCaptureCheck.Verdict.SILENT &&
+                    rebuilds == 0 && ++silentWindows < SILENT_WINDOWS
+                if (waitForSound) {
+                    check.reset()
+                } else {
+                    if (verdict != MicrophoneCaptureCheck.Verdict.OK && rebuilds < MAX_REBUILDS) return verdict.label
+                    // Keep the last working path even if it is slow. Never loop for the whole call.
+                    check = null
+                }
+            }
             val converter = resampler
             val available = converter?.processInto(readBuffer, count) ?: count
             val samples = converter?.output ?: readBuffer
@@ -239,6 +290,7 @@ internal class MicrophoneUplink(
                 }
             }
         }
+        return null
     }
 
     private fun sendFrame(socket: DatagramSocket, counters: MicrophoneCounters, frame: ByteArray) {
@@ -324,16 +376,28 @@ internal class MicrophoneUplink(
     }
 
     @Synchronized
-    private fun release() {
+    private fun releaseRecorder() {
         runCatching { echoCanceler?.release() }
         echoCanceler = null
         val currentRecorder = recorder
         recorder = null
+        runCatching {
+            if (currentRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) currentRecorder.stop()
+        }
         try {
             currentRecorder?.release()
         } catch (_: Exception) {
             // Best effort.
         }
+        opus?.close()
+        opus = null
+        resampler = null
+        residualEcho?.flushStats()
+        residualEcho = null
+        levels?.flush()
+    }
+
+    private fun release() {
         val currentSocket = socket
         socket = null
         try {
@@ -341,16 +405,16 @@ internal class MicrophoneUplink(
         } catch (_: Exception) {
             // Best effort.
         }
-        opus?.close()
-        residualEcho?.flushStats()
-        levels?.flush()
-        residualEcho = null
+        releaseRecorder()
     }
 
     private companion object {
         const val TAG = "coorlay-usb"
         const val MIN_READ_BYTES = 2_048
         const val CALL_PLAYBACK_WAIT_MS = 500L
+        const val MAX_REBUILDS = 2
+        const val SILENT_WINDOWS = 3
+        const val EMPTY_READ_NS = 1_000_000_000L
         const val CLOSE_JOIN_MILLIS = 500L
         const val DEFAULT_OPUS_BITRATE = 32_000
         /** 5 s of 20 ms frames. */

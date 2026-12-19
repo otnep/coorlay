@@ -1,4 +1,4 @@
-# coorlay 1.0.5 setup and first connection
+# coorlay 1.0.6 setup and first connection
 
 [Русский](ROOT-INSTALL.md) · **English**
 
@@ -6,19 +6,19 @@
 
 1. Park the car and set the parking brake. Stay parked while setting up and testing CarPlay.
 2. Open the head unit's built-in settings and look for “About system” or “About device.” The menu name may vary. Find the **head unit software version** and take a photo of the full line.
-3. Look for **H30, H40, or H50** in that line. Some H30 units show only `05.05.10500` or `05.05.10600`. If you cannot identify the version, ask for help and share the photo before proceeding. `1.0.5` is the app version, and `v9` is the experimental H50 installer version. Use the head unit software version to choose your steps.
+3. Look for **H30, H40, or H50** in that line. Some H30 units show only `05.05.10500` or `05.05.10600`. If you cannot identify the version, ask for help and share the photo before proceeding. `1.0.6` is the app version, and `v9` is the experimental H50 installer version. Use the head unit software version to choose your steps.
 
 ## 2. Before you install
 
-- This kit is for the factory Geely Coolray SX11 head unit running Android 4.3. Install **`coorlay-1.0.5.apk`** first using the built-in file manager. The APK is the only file you need on the USB drive for this step.
-- You can update from the official 1.0.4 release without uninstalling the app. If you are updating from an older official version, save any settings you want to keep and read the [signing key change notes](https://github.com/otnep/coorlay/releases/tag/v1.0.4).
+- This kit is for the factory Geely Coolray SX11 head unit running Android 4.3. Install **`coorlay-1.0.6.apk`** first using the built-in file manager. The APK is the only file you need on the USB drive for this step.
+- You can update from the official 1.0.4 or 1.0.5 release without uninstalling the app. If you are updating from an older official version, save any settings you want to keep and read the [signing key change notes](https://github.com/otnep/coorlay/releases/tag/v1.0.4).
 - Keep the head unit powered on until installation finishes. If the built-in file manager cannot open the APK or installation is blocked, save the error message and ask for help.
 
 ## 3. Install the app
 
-1. Download `coorlay-1.0.5.apk` to your computer and copy only that file to a regular USB drive. If the head unit cannot see the drive, use a FAT32 drive. Formatting erases the drive's contents. [Download APK 1.0.5](https://github.com/otnep/coorlay/releases/download/v1.0.5/coorlay-1.0.5.apk)
+1. Download `coorlay-1.0.6.apk` to your computer and copy only that file to a regular USB drive. If the head unit cannot see the drive, use a FAT32 drive. Formatting erases the drive's contents. [Download APK 1.0.6](https://github.com/otnep/coorlay/releases/download/v1.0.6/coorlay-1.0.6.apk)
 2. Plug the drive into the head unit and open the APK in the built-in file manager. Select “Install.” If Android asks you to allow installation from unknown sources, enable that setting for this APK and turn it off again once installation finishes.
-3. Open coorlay. Check that **1.0.5** appears in the corner of the home screen.
+3. Open coorlay. Check that **1.0.6** appears in the corner of the home screen.
 
 ## 4. Connect your iPhone
 
@@ -70,6 +70,6 @@ Record the full head unit software version, iPhone model, iOS version, and conne
 
 ---
 
-[Download coorlay 1.0.5](https://github.com/otnep/coorlay/releases/download/v1.0.5/coorlay-1.0.5.apk) · [Download the experimental H50.00032 kit](https://github.com/otnep/coorlay/releases/tag/v1.0.4-h50-wifi-direct-v9) · [USB installer for 1.0.4 only](https://github.com/otnep/coorlay/releases/download/v1.0.4/coorlay-1.0.4-usb-install.zip)
+[Download coorlay 1.0.6](https://github.com/otnep/coorlay/releases/download/v1.0.6/coorlay-1.0.6.apk) · [Download the experimental H50.00032 kit](https://github.com/otnep/coorlay/releases/tag/v1.0.4-h50-wifi-direct-v9) · [USB installer for 1.0.4 only](https://github.com/otnep/coorlay/releases/download/v1.0.4/coorlay-1.0.4-usb-install.zip)
 
 [Technical guide in Russian](TECHNICAL.md)

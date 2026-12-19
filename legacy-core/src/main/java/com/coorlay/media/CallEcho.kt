@@ -67,8 +67,9 @@ internal class CallEcho private constructor(private val state: ByteBuffer, priva
     private var offsetMs = -1
     private var maxUs = 0L
     private var slow = 0
+    private val counters = IntArray(3)
 
-    // Only the two native operations share the state. Neither IPC nor a blocking
+    // Serialize all access to the native state. Neither IPC nor a blocking
     // AudioTrack write belongs under this lock. The direct buffer owns its storage.
     fun render(pcm: ByteArray, offset: Int, length: Int, rate: Int, channels: Int) {
         if (!enabled || rate != 16_000 || channels != 1) return
@@ -104,7 +105,13 @@ internal class CallEcho private constructor(private val state: ByteBuffer, priva
 
     fun flushStats() {
         if (frames == 0) return
-        report("CALL residual echo: frames=$frames aligned=$aligned filtered=$filtered offsetMs=$offsetMs maxUs=$maxUs")
+        val details = if (!enabled) "" else try {
+            synchronized(state) { NativeCallEcho.stats(state, counters) }
+            " searches=${counters[0]} pathReused=${counters[1]} filteredFrozen=${counters[2]} slow=$slow"
+        } catch (_: LinkageError) {
+            ""
+        }
+        report("CALL residual echo: frames=$frames aligned=$aligned filtered=$filtered offsetMs=$offsetMs maxUs=$maxUs$details")
         frames = 0
         aligned = 0
         filtered = 0
@@ -133,4 +140,5 @@ private object NativeCallEcho {
     @JvmStatic external fun size(): Int
     @JvmStatic external fun render(state: ByteBuffer, pcm: ByteArray, offset: Int, length: Int)
     @JvmStatic external fun capture(state: ByteBuffer, pcm: ByteArray): Int
+    @JvmStatic external fun stats(state: ByteBuffer, counters: IntArray)
 }

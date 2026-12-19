@@ -23,6 +23,7 @@ class NcmUsbBridge private constructor(private val pipe: LegacyUsbPipe,
     private val writeTimeouts = AtomicLong()
     private val readTimeouts = AtomicLong()
     private val startup = LegacyNcmStartupPolicy()
+    private val linkStats = NcmLinkStats(onDiagnostic)
     private var writeNotReady = false
     private val statusThread = Thread(::drainStatus, "legacy-ncm-status").apply {
         isDaemon = true
@@ -32,9 +33,10 @@ class NcmUsbBridge private constructor(private val pipe: LegacyUsbPipe,
         startup.attempted()
         val block = Ntb16Codec.build(frame, sequence)
         sequence = (sequence + 1) and 65535
-        val started = System.nanoTime()
+        val started = linkStats.now()
         val count = pipe.transfer(output.address, block, timeoutMillis)
         val tookMs = (System.nanoTime() - started) / 1_000_000L
+        linkStats.wrote(frame.size, started, delivered = count == block.size)
         // Video freezes of ~2 s while swiping (2026-10-08): TCP ACKs and touches leave through this one
         // synchronous write, so a slow bulk-out would stall them all. Log every slow write to confirm or rule out.
         if (tookMs >= SLOW_WRITE_MS) onDiagnostic("NCM bulk-out slow ms=$tookMs bytes=${block.size} result=$count")
@@ -58,13 +60,17 @@ class NcmUsbBridge private constructor(private val pipe: LegacyUsbPipe,
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         while (true) {
             if (startup.timedOut()) throw IphoneUsbException.DeviceUnavailable(LegacyNcmStartupPolicy.MESSAGE)
-            if (frames.isNotEmpty()) return@synchronized frames.removeFirst()
+            if (frames.isNotEmpty()) {
+                linkStats.frameRead()
+                return@synchronized frames.removeFirst()
+            }
             if (rx.parse(frames)) continue
             val remaining = (deadline - System.nanoTime()) / 1_000_000L
             if (remaining <= 0) return@synchronized null
             val offset = rx.readOffset()
             val count = pipe.transfer(input.address, rx.bytes, offset, RX_READ_BYTES, remaining.coerceAtMost(1000).toInt().coerceAtLeast(1))
             if (count > 0) {
+                linkStats.read(count)
                 startup.progressed()
                 if (receivedBlocks.incrementAndGet() == 1L) onDiagnostic("NCM first bulk-in bytes=$count")
                 rx.received(count)

@@ -1,6 +1,7 @@
 package com.coorlay.network
 
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.util.Log
 import com.coorlay.transport.EthernetIpv6Codec
 import com.coorlay.transport.NcmUsbBridge
@@ -13,6 +14,21 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
+
+/** DiPlay #1396. Ask on each pump thread. Keep Dalvik's existing priority if the firmware refuses. */
+internal fun requestNcmPriority(
+    direction: String,
+    report: (String) -> Unit,
+    raise: () -> Unit = { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) },
+    current: () -> Int = { Process.getThreadPriority(Process.myTid()) },
+) {
+    val refused = runCatching(raise).exceptionOrNull()
+    val nice = runCatching(current).getOrNull()
+    runCatching {
+        val reason = if (refused == null) "" else " refused=${refused.javaClass.simpleName}"
+        report("NCM pump priority pump=$direction nice=${nice ?: "unknown"}$reason")
+    }
+}
 
 /**
  * Moves IPv6 packets between an Android VpnService tun and the iPhone NCM Ethernet link.
@@ -72,6 +88,7 @@ class Ipv6NcmBridge(
     }
 
     private fun runNcmToTun() {
+        requestNcmPriority("in", onDiagnostic)
         val output = FileOutputStream(tun.fileDescriptor)
         try {
             while (running.get()) {
@@ -121,6 +138,7 @@ class Ipv6NcmBridge(
     }
 
     private fun runTunToNcm() {
+        requestNcmPriority("out", onDiagnostic)
         val input = FileInputStream(tun.fileDescriptor)
         val buffer = ByteArray(TUN_READ_BYTES)
         try {

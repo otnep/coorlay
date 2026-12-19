@@ -32,6 +32,7 @@ interface MediaSink {
         onVideoFrame(type, exact, senderNanos, arrivalNanos)
     }
     fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) {}
+    fun onTouchLatency(latencyNs: Long, maxSendNs: Long) {}
     fun setVideoDiagnosticHandler(type: Int, handler: (String) -> Unit) {}
     fun onScreenStreamActive(type: Int, active: Boolean) {}
     fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {}
@@ -121,7 +122,12 @@ class CarPlayMediaEngine(
                 override fun onFrame(naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long) =
                     sink.onVideoFrame(type, naluBytes, senderNanos, arrivalNanos)
                 override fun onFrame(naluBytes: ByteArray, length: Int, senderNanos: Long, arrivalNanos: Long,
-                    recycle: (ByteArray) -> Unit) = sink.onVideoFrame(type, naluBytes, length, senderNanos, arrivalNanos, recycle)
+                    recycle: (ByteArray) -> Unit) {
+                    if (type == STREAM_TYPE_MAIN_SCREEN && length > 0) {
+                        session.touchLatency.onFrame(arrivalNanos)?.let { sink.onTouchLatency(it.latencyNs, it.maxSendNs) }
+                    }
+                    sink.onVideoFrame(type, naluBytes, length, senderNanos, arrivalNanos, recycle)
+                }
                 override fun onClosed(cause: Throwable?) {
                     Log.w(
                         TAG,

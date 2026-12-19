@@ -57,6 +57,25 @@ class OemBluetoothControlTest {
         awaitUnregistered(settings)
     }
 
+    @Test fun h50WaitsForTwoConsistentOffReadingsWithoutRepeatingPowerCommand() {
+        val settings = RadioSettings(initiallyOn = true, turningOffReads = 1)
+        val result = OemBluetoothControl.requestForTest(Manager(settings), timeoutMs = 3000,
+            enable = false, confirmOff = true)
+        assertNull(result.error)
+        assertEquals(300, result.state)
+        assertTrue(settings.readyReads.get() >= 4)
+        assertEquals(1, settings.disables.get())
+    }
+
+    @Test fun h50NeverConfirmsAStuckTransition() {
+        val settings = RadioSettings(initiallyOn = true, turningOffReads = Int.MAX_VALUE)
+        val result = OemBluetoothControl.requestForTest(Manager(settings), timeoutMs = 650,
+            enable = false, confirmOff = true)
+        assertNotNull(result.error)
+        assertEquals(1, settings.disables.get())
+        awaitUnregistered(settings)
+    }
+
     @Test fun aRefusedTurnOffDuringACallIsReportedAndNotRetriedInPlace() {
         val settings = RadioSettings(initiallyOn = true, acceptEnable = false)
         val result = OemBluetoothControl.requestForTest(Manager(settings), timeoutMs = 2000, enable = false)
@@ -184,6 +203,7 @@ class OemBluetoothControlTest {
         private val changeState: Boolean = true,
         private val onRegister: () -> Unit = {},
         private val readyGate: CountDownLatch? = null,
+        private var turningOffReads: Int = 0,
     ) : Binder() {
         val registers = AtomicInteger(); val unregisters = AtomicInteger()
         val enables = AtomicInteger(); val disables = AtomicInteger(); val readyReads = AtomicInteger()
@@ -205,7 +225,7 @@ class OemBluetoothControlTest {
                     if (acceptEnable && changeState) on = wanted
                     reply.writeInt(if (acceptEnable) 1 else 0) }
                 18 -> reply.writeInt(if (on) 1 else 0)
-                19 -> reply.writeInt(if (on) 302 else 300)
+                19 -> reply.writeInt(if (on) 302 else if (turningOffReads-- > 0) 303 else 300)
                 else -> error("Unexpected OEM transaction $code")
             }
             return true

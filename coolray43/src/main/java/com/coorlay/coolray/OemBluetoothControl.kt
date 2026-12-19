@@ -72,11 +72,12 @@ object OemBluetoothControl {
      * Call on a background worker. Binding/callback delivery/unbinding use the main Looper. [enable] false turns the
      * head unit's Bluetooth off (IBtSettings.setBtEnable(false)); the firmware refuses that during a call.
      */
-    fun request(context: Context, cancelled: () -> Boolean = { false }, enable: Boolean = true, report: (String) -> Unit): Result {
+    fun request(context: Context, cancelled: () -> Boolean = { false }, enable: Boolean = true,
+        confirmOff: Boolean = false, report: (String) -> Unit): Result {
         check(Looper.myLooper() != Looper.getMainLooper()) { "OEM Bluetooth request requires a worker" }
         val app = context.applicationContext ?: context
         val component = service(app) ?: return Result(error = "OEM Bluetooth service unavailable")
-        return execute(DEADLINE_MS, cancelled, report, enable) { call ->
+        return execute(DEADLINE_MS, cancelled, report, enable, confirmOff) { call ->
             val handler = Handler(Looper.getMainLooper())
             val connected = CountDownLatch(1)
             val remote = AtomicReference<IBinder?>()
@@ -124,8 +125,9 @@ object OemBluetoothControl {
 
     /** Exercise the same bounded Binder path without binding a physical radio service. */
     internal fun requestForTest(manager: IBinder, timeoutMs: Long = 1000,
-        cancelled: () -> Boolean = { false }, enable: Boolean = true, report: (String) -> Unit = {}): Result =
-        execute(timeoutMs, cancelled, report, enable) { manager }
+        cancelled: () -> Boolean = { false }, enable: Boolean = true, confirmOff: Boolean = false,
+        report: (String) -> Unit = {}): Result =
+        execute(timeoutMs, cancelled, report, enable, confirmOff) { manager }
 
     private class Call(val deadline: Long, val cancelled: () -> Boolean) {
         val closed = AtomicBoolean()
@@ -141,7 +143,7 @@ object OemBluetoothControl {
         }
     }
 
-    private fun execute(timeoutMs: Long, cancelled: () -> Boolean, report: (String) -> Unit, enable: Boolean = true,
+    private fun execute(timeoutMs: Long, cancelled: () -> Boolean, report: (String) -> Unit, enable: Boolean, confirmOff: Boolean,
         obtainManager: (Call) -> IBinder): Result {
         if (!busy.compareAndSet(false, true)) return Result(error = tr("Предыдущий OEM Binder-вызов ещё выполняется", "The previous OEM Binder call is still running"))
         val call = Call(nowMillis() + timeoutMs, cancelled)
@@ -151,7 +153,7 @@ object OemBluetoothControl {
             val manager = obtainManager(call)
             call.check()
             val future: Future<*> = binderWorker.submit {
-                try { runManager(manager, call, report, enable) }
+                try { runManager(manager, call, report, enable, confirmOff) }
                 catch (error: Exception) { fail(call, report, error) }
                 finally { busy.set(false) }
             }
@@ -185,7 +187,7 @@ object OemBluetoothControl {
         return call.result.get().copy(error = message).also { call.result.set(it) }
     }
 
-    private fun runManager(manager: IBinder, call: Call, report: (String) -> Unit, enable: Boolean = true) {
+    private fun runManager(manager: IBinder, call: Call, report: (String) -> Unit, enable: Boolean, confirmOff: Boolean) {
         var settings: IBinder? = null
         var registrationAttempted = false
         val callback = SettingsCallback(call.closed, report)
@@ -210,6 +212,7 @@ object OemBluetoothControl {
             call.result.set(call.result.get().copy(sppAvailable = spp))
             report("OEM BT SPP binder present=$spp; transport not tested")
             var previous: Result? = null
+            var offSamples = 0
             while (true) {
                 val ready = step("ready") { transact(remote, SETTINGS, 1) { it.readInt() != 0 } }
                 val enabled = step("enabled") { transact(remote, SETTINGS, 18) { it.readInt() != 0 } }
@@ -218,8 +221,16 @@ object OemBluetoothControl {
                 call.result.set(current)
                 if (current != previous) { report(current.describe()); previous = current }
                 if (enable && ready && enabled && state == STATE_ON) return
-                if (!enable && ready && (!enabled || state == STATE_OFF)) return
-                if (ready && current.enableAccepted == null) {
+                // H50 shares the radio with the hotspot. A changing enabled flag alone is
+                // insufficient evidence that the radio has left its transitional state.
+                val turningOff = !enable && (!enabled || state == STATE_OFF)
+                if (ready && turningOff && !confirmOff) return
+                offSamples = if (ready && !enable && !enabled && state == STATE_OFF) offSamples + 1 else 0
+                if (offSamples == 2) {
+                    report("OEM BT confirmed OFF state=300 samples=2")
+                    return
+                }
+                if (ready && !turningOff && current.enableAccepted == null) {
                     val accepted = step(if (enable) "enable" else "disable") {
                         transact(remote, SETTINGS, 5, { it.writeInt(if (enable) 1 else 0) }) { it.readInt() != 0 }
                     }

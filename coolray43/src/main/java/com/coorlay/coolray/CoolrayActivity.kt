@@ -22,6 +22,7 @@ import com.coorlay.UiText.tr
 import com.coorlay.airplay.*
 import com.coorlay.media.AndroidMediaSink
 import com.coorlay.media.CarPlayTouchMapper
+import com.coorlay.media.RingtoneVolume
 import com.coorlay.network.CarPlayVpnService
 import com.coorlay.network.WifiP2pGroupManager
 import com.coorlay.orchestration.*
@@ -58,6 +59,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         Thread(action, "coorlay-hotspot").apply { isDaemon = true }
     }
     private val sessionHotspot = SessionHotspot(::queueHotspotStop)
+    private var hotspotSample: HotspotSample? = null
     private var hotspotAction: BoundedAction<HotspotResult>? = null
     /** P2P state reports (sticky: the current one arrives on registration); see [WifiDirectReadiness]. */
     private val p2pEvents = object : BroadcastReceiver() {
@@ -118,7 +120,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     /** «Detailed journal»: packet dumps, Wi-Fi counters, ANW SDK log. Off in releases unless the driver turns it on. */
     private val detailedLogs get() = prefs.getBoolean(DETAILED_LOGS, BuildConfig.DETAILED_LOGS_DEFAULT)
     private val journal by lazy { ConnectionJournal(filesDir) { Log.e("coorlay", "Could not write the journal", it) } }
-    private val screens by lazy { SettingsScreens(this, settingsHost, journal) }
+    private val ringtoneVolume by lazy { RingtoneVolume(prefs.getInt(RINGTONE_PERCENT, RingtoneVolume.DEFAULT)) }
+    private val screens by lazy { SettingsScreens(this, settingsHost, journal, ringtoneVolume) }
     private val settingsHost = object : SettingsScreens.Host {
         override val prefs get() = this@CoolrayActivity.prefs
         override val destroyed get() = this@CoolrayActivity.destroyed
@@ -539,9 +542,10 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
     }
     private fun beginWireless() {
         val settings = sessionHotspot.settings
+        val recovery = sessionHotspot.recovery.take()
         // Restarted also when it runs with other values (a test network "iPhone" was left on, 2026-10-09).
         if (settings == null || Build.VERSION.SDK_INT > 18 ||
-            (pendingHotspotStops == 0 && LegacySoftAp.runsWith(applicationContext, settings) != false)) {
+            (recovery == null && pendingHotspotStops == 0 && LegacySoftAp.runsWith(applicationContext, settings) != false)) {
             // Wi-Fi Direct makes its network later, after Bluetooth: its step must not be passed yet.
             if (settings != null)
                 progressStep(WirelessStep.WIFI, tr("Точка доступа магнитолы готова", "The head-unit hotspot is ready"))
@@ -550,9 +554,10 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         }
         val request = bluetoothRequest
         progressStep(WirelessStep.WIFI, tr("Включение точки доступа магнитолы…", "Turning on the head-unit hotspot…"))
-        log(tr("Точка ${settings.ssid} выключена; включение…", "Hotspot ${settings.ssid} is off; turning it on…"))
+        if (recovery == null) log(tr("Точка ${settings.ssid} выключена; включение…", "Hotspot ${settings.ssid} is off; turning it on…"))
+        else log("H50 hotspot checking clients before retry", display = false)
         val action = BoundedAction(handler, hotspotTasks,
-            request = { cancelled -> LegacySoftAp.start(applicationContext, settings, cancelled) { log(it, display = false) } },
+            request = { cancelled -> LegacySoftAp.start(applicationContext, settings, cancelled, recovery) { log(it, display = false) } },
             failure = { HotspotResult(false, it) }, describe = HotspotResult::describe, label = "HOTSPOT",
             report = { log(it, display = false) })
         hotspotAction = action
@@ -564,6 +569,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 wirelessFailed(WirelessFailure.WIFI, "hotspot: ${result.error}")
                 return@start
             }
+            if (settings === sessionHotspot.settings) sessionHotspot.recovery.started()
             log(tr("Точка ${settings.ssid} включена", "Hotspot ${settings.ssid} is on"))
             beginBluetooth(forCarPlay = true)
         }
@@ -612,7 +618,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
      * shows the problem only when the retries are spent. Several signals of one attempt count once. Wi-Fi Direct
      * that never worked here (stock firmware) fails the same way every time: shown at once.
      */
-    private fun wirelessFailed(kind: WirelessFailure, reason: String) {
+    private fun wirelessFailed(kind: WirelessFailure, reason: String, timeout: WirelessWait? = null) {
         if (!wirelessFlow || destroyed || failedAttemptId == wirelessAttemptId) return
         failedAttemptId = wirelessAttemptId
         log("WIRELESS attempt $wirelessAttemptId failed ($kind, retry $wirelessRetries/$WIRELESS_RETRIES): $reason", display = false)
@@ -645,7 +651,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                 "The head-unit Wi-Fi network did not turn on. Try again; if that does not help, turn the head unit off and on.")
             WirelessFailure.BLUETOOTH -> tr("Bluetooth магнитолы не включился. Повторите; если не поможет — выключите и снова включите магнитолу.",
                 "The head-unit Bluetooth did not turn on. Try again; if that does not help, turn the head unit off and on.")
-            else -> tr("iPhone не ответил. Проверьте на iPhone:\n• Bluetooth и Wi-Fi включены\n• телефон разблокирован\n" +
+            else -> timeout?.let { wirelessWaitText(it, expired = true) } ?: tr("iPhone не ответил. Проверьте на iPhone:\n• Bluetooth и Wi-Fi включены\n• телефон разблокирован\n" +
                     "• CarPlay разрешён для этой машины: Настройки → Основные → CarPlay",
                 "The iPhone did not answer. Check on the iPhone:\n• Bluetooth and Wi-Fi are on\n• the phone is unlocked\n" +
                     "• CarPlay is allowed for this car: Settings → General → CarPlay")
@@ -668,10 +674,44 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
 
     private fun looksLikeIphone(phone: PairedPhone) = phone.label.contains("iphone", ignoreCase = true)
 
+    private fun wirelessWaitText(stage: WirelessWait, expired: Boolean = false): String {
+        val what = when (stage) {
+            WirelessWait.START_SESSION -> tr("команды запуска CarPlay от iPhone", "the iPhone to request CarPlay")
+            WirelessWait.FIRST_FRAME -> tr("первого кадра CarPlay", "the first CarPlay frame")
+            WirelessWait.AIRPLAY -> when (hotspotSample?.stage) {
+                HotspotStage.JOIN -> tr("подключения iPhone к точке доступа", "the iPhone to join the hotspot")
+                HotspotStage.DHCP -> tr("выдачи IP-адреса по DHCP", "an IP address from DHCP")
+                else -> tr("соединения AirPlay", "the AirPlay connection")
+            }
+        }
+        return if (expired) tr("Истекло время ожидания $what. Разблокируйте iPhone и повторите подключение.",
+            "Timed out waiting for $what. Unlock the iPhone and try again.")
+        else tr("Ожидание $what…", "Waiting for $what…")
+    }
+
+    private fun pollHotspot(run: Int, watch: H50Hotspot) {
+        fun waiting() = !destroyed && generation == run && !videoActive &&
+            (lastWirelessStatus as? CarPlayStatus.WaitingWireless)?.stage == WirelessWait.AIRPLAY
+        if (!waiting()) return
+        hotspotTasks.execute {
+            val sample = watch.sample(applicationContext)
+            handler.post {
+                if (!waiting()) return@post
+                if (hotspotSample?.stage != sample.stage || hotspotSample?.clients != sample.clients) {
+                    hotspotSample = sample
+                    log("H50 hotspot waiting=${sample.stage} clients=${sample.clients ?: "unknown"}", display = false)
+                    progressStep(WirelessStep.CARPLAY, wirelessWaitText(WirelessWait.AIRPLAY))
+                }
+                handler.postDelayed({ pollHotspot(run, watch) }, 3000)
+            }
+        }
+    }
+
     /** Status lines of the session as progress steps; failures go to [wirelessFailed]. */
     private fun wirelessProgress(status: CarPlayStatus) {
         if (!wirelessFlow) return
         when (status) {
+            is CarPlayStatus.WaitingWireless -> progressStep(WirelessStep.CARPLAY, wirelessWaitText(status.stage))
             CarPlayStatus.DiscoveringMfi, CarPlayStatus.MfiReady, CarPlayStatus.StartingHotspot ->
                 if (sessionHotspot.settings != null) progressStep(WirelessStep.IPHONE, tr("Подготовка…", "Preparing…"))
                 else progressStep(WirelessStep.WIFI, tr("Создание сети Wi-Fi Direct…", "Creating the Wi-Fi Direct network…"))
@@ -684,7 +724,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             // The controller wraps a Wi-Fi Direct start failure as "Could not establish WIFI_P2P hotspot: …".
             is CarPlayStatus.Failed -> wirelessFailed(
                 if (sessionHotspot.settings == null && "WIFI_P2P" in status.message) WirelessFailure.WIFI_DIRECT else WirelessFailure.IPHONE,
-                status.message)
+                status.message, status.wirelessTimeout)
             else -> Unit
         }
     }
@@ -1126,6 +1166,9 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         // must not change the negotiated canvas or touch coordinates mid-session.
         val display = displaySelection()
         val hotspot = if (wireless) sessionHotspot.settings else null
+        hotspotSample = null
+        val watch = if (watchH50Hotspot(Build.DISPLAY.orEmpty(), Build.VERSION.SDK_INT, hotspot != null))
+            H50Hotspot().also { hotspotTasks.execute { it.baseline() } } else null
         sessionDisplay = display
         updateVideoBounds()
         log(display.diagnostic(), display = false)
@@ -1203,6 +1246,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                     "advertised current=${runtime.availableCurrentMilliAmps} mA", display = false)
                 val mediaSink = AndroidMediaSink(this, size.width, size.height, report = { log(it) },
                     callEchoEnabled = { prefs.getBoolean(CALL_ECHO, true) },
+                    ringtoneVolume = ringtoneVolume,
                     onVideoActive = { runOnUiThread { if (generation == run && !destroyed) {
                         videoActive = true
                         cancelUsbRecovery()
@@ -1300,11 +1344,24 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                         if (current == CarPlayStatus.WaitingForIphone) recordUsbDiagnostics()
                         if (!wireless) runOnUiThread { if (generation == run && !destroyed) usbProgress(current) }
                         // The controller reports on the main thread.
-                        if (wireless) { lastWirelessStatus = current; wirelessProgress(current) }
+                        if (wireless) {
+                            lastWirelessStatus = current
+                            if (watch != null && current is CarPlayStatus.HotspotReady) {
+                                wlanStats?.hotspotInterface = current.interfaceName
+                            }
+                            if (watch != null && current is CarPlayStatus.Failed && !videoActive) {
+                                sessionHotspot.recovery.failed(current.wirelessTimeout, watch)
+                            }
+                            if (watch != null && current is CarPlayStatus.WaitingWireless && current.stage == WirelessWait.AIRPLAY) {
+                                pollHotspot(run, watch)
+                            }
+                            wirelessProgress(current)
+                        }
                     } },
                     loadPairRecord = { AirPlayPersistence.loadLockdownRecord(this) },
                     savePairRecord = { AirPlayPersistence.saveLockdownRecord(this, it) },
                     clearPairRecord = { AirPlayPersistence.clearLockdownRecord(this) },
+                    watchHotspot = watch != null,
                     onBluetoothRelease = { stillReady ->
                         if (wireless) handler.postDelayed({ bluetoothOffForCarPlay(run, 1, stillReady) }, BT_OFF_DELAY_MS)
                     },
@@ -1326,15 +1383,22 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
                     clusterMedia = media
                     receiver.nowPlayingListener = { nowPlaying -> media.update(nowPlaying) }
                 }
-                receiver.callListener = { phase -> log("CALL CarPlay phase=${phase ?: "none"}", display = false) }
+                receiver.callListener = { phase ->
+                    mediaSink.setCallPhase(phase)
+                    log("CALL CarPlay phase=${phase ?: "none"}", display = false)
+                }
                 if (clusterNavigation != null || clusterMedia != null) {
                     runOnUiThread { handler.removeCallbacks(clusterTick); handler.postDelayed(clusterTick, 1000) }
                 }
                 // Always sampled in wireless sessions (the silence check needs it); journaled only with detailed logs.
                 if (wireless) {
-                    wlanStatsLogged = detailedLogs
-                    wlanStats = WlanStats(groupOnly = !manual)
-                    runOnUiThread { handler.removeCallbacks(wlanTick); handler.postDelayed(wlanTick, WLAN_STATS_MS) }
+                    runOnUiThread {
+                        if (generation != run || destroyed) return@runOnUiThread
+                        wlanStatsLogged = detailedLogs
+                        wlanStats = WlanStats(groupOnly = !manual)
+                        handler.removeCallbacks(wlanTick)
+                        handler.postDelayed(wlanTick, WLAN_STATS_MS)
+                    }
                 }
                 log("START: starting the controller", display = false)
                 receiver.start()
@@ -1384,11 +1448,13 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
             log("Bluetooth: no accessible Neusoft service for wireless CarPlay", display = false)
             return
         }
+        val confirmOff = watchH50Hotspot(Build.DISPLAY.orEmpty(), Build.VERSION.SDK_INT, sessionHotspot.settings != null)
         // Stored first: a crash before the restore must not leave Bluetooth off for good.
         prefs.edit().putBoolean(BT_OFF_BY_COORLAY, true).commit()
         // The same single worker as the Bluetooth enable before a connection: the two never overlap.
         bluetoothEnableTasks.execute {
-            val result = OemBluetoothControl.request(applicationContext, cancelled = ::cancelled, enable = false) {
+            val result = OemBluetoothControl.request(applicationContext, cancelled = ::cancelled, enable = false,
+                confirmOff = confirmOff) {
                 log(it, display = false)
             }
             val off = result.error == null && (result.enabled == false || result.state == OemBluetoothControl.STATE_OFF)
@@ -1440,6 +1506,7 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
         CarPlayStatus.WaitingForPairedIphone -> tr("Выберите сопряжённый iPhone в настройках", "Choose a paired iPhone in settings")
         CarPlayStatus.ConnectingBluetooth -> tr("Подключение к iPhone через Bluetooth", "Connecting to the iPhone over Bluetooth")
         CarPlayStatus.RunningWireless, CarPlayStatus.RunningControl -> tr("Ожидание изображения CarPlay", "Waiting for the CarPlay picture")
+        is CarPlayStatus.WaitingWireless -> wirelessWaitText(value.stage)
         CarPlayStatus.WirelessActive -> tr("CarPlay подключён", "CarPlay connected")
         CarPlayStatus.ControlEnded -> tr("Соединение завершено", "Connection ended")
         // «iAP2 link ended» is the iPhone closing the session, not a coorlay crash (tester read it as one).
@@ -1496,6 +1563,8 @@ class CoolrayActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun autoStep() {
         if (!autoConnect || destroyed || videoActive || pendingVpn || wifiDirectProbe) return
+        // The H50 startup deadlines own this attempt, including a late TCP connection.
+        if (sessionWireless && controller != null && lastWirelessStatus is CarPlayStatus.WaitingWireless) return
         // A USB session (or its reconnect polling) keeps the phone only while an iPhone is on the USB bus.
         val usbSession = wiredRequested || (controller != null && !sessionWireless)
         if (usbSession && appleUsbPresent()) return

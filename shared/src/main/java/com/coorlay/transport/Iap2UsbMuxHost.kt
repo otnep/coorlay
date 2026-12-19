@@ -2,7 +2,6 @@ package com.coorlay.transport
 
 import android.util.Log
 import java.io.Closeable
-import java.util.ArrayDeque
 
 /** The USB pipe boundary, also used to replay captured handshake traffic in tests. */
 internal interface UsbMuxIo : Closeable {
@@ -31,6 +30,11 @@ class Iap2UsbMuxHost private constructor(
     private var nextSourcePort = FIRST_SOURCE_PORT
     private lateinit var readerThread: Thread
     private var receiveBuffer = ByteArray(0)
+    private var onDiagnostic: (String) -> Unit = {}
+
+    internal fun diagnostic(line: String) {
+        runCatching { onDiagnostic(line) }
+    }
 
     private data class MuxFrame(
         val protocol: Int,
@@ -317,18 +321,21 @@ class Iap2UsbMuxHost private constructor(
         fun open(
             pipe: Iap2UsbSession,
             readTimeoutMillis: Long = 1_000,
+            onDiagnostic: (String) -> Unit = {},
         ): Iap2UsbMuxHost = open(object : UsbMuxIo {
             override fun write(data: ByteArray, timeoutMillis: Int) = pipe.write(data, timeoutMillis)
             override fun read(timeoutMillis: Long): ByteArray? = pipe.read(timeoutMillis)
             override fun close() = pipe.close()
-        }, readTimeoutMillis)
+        }, readTimeoutMillis, onDiagnostic)
 
         internal fun open(
             pipe: UsbMuxIo,
             readTimeoutMillis: Long = 1_000,
+            onDiagnostic: (String) -> Unit = {},
         ): Iap2UsbMuxHost {
             require(readTimeoutMillis > 0) { "readTimeoutMillis must be positive" }
             return Iap2UsbMuxHost(pipe, readTimeoutMillis).also {
+                it.onDiagnostic = onDiagnostic
                 try {
                     it.begin()
                 } catch (error: Throwable) {
@@ -369,7 +376,7 @@ class Iap2UsbMuxTcpConnection internal constructor(
 ) : BlockingDuplexByteStream {
     private val stateLock = Object()
     private val writeLock = Any()
-    private val received = ArrayDeque<ByteArray>()
+    private var received: UsbMuxReceiveQueue? = null
     private var nextSequence = 0
     private var nextAcknowledgement = 0
     private var connected = false
@@ -410,9 +417,12 @@ class Iap2UsbMuxTcpConnection internal constructor(
         require(maxBytes > 0) { "maxBytes must be positive" }
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
         val deadline = System.nanoTime() + timeoutMillis * NANOS_PER_MILLISECOND
-        synchronized(stateLock) {
-            while (received.isEmpty() && !closed) {
-                val remainingNanos = deadline - System.nanoTime()
+        val gapFailure = synchronized(stateLock) {
+            while (received?.readable != true && !closed) {
+                val now = System.nanoTime()
+                val gapRemaining = received?.gapRemainingNs(now) ?: Long.MAX_VALUE
+                if (gapRemaining <= 0) break
+                val remainingNanos = minOf(deadline - now, gapRemaining)
                 if (remainingNanos <= 0) return null
                 try {
                     stateLock.wait(remainingNanos / NANOS_PER_MILLISECOND, (remainingNanos % NANOS_PER_MILLISECOND).toInt())
@@ -422,17 +432,17 @@ class Iap2UsbMuxTcpConnection internal constructor(
                 }
             }
             failure?.let { throw it }
-            if (received.isEmpty()) {
-                return ByteArray(0)
-            }
-            val packet = received.removeFirst()
-            return if (packet.size <= maxBytes) {
-                packet
-            } else {
-                received.addFirst(packet.copyOfRange(maxBytes, packet.size))
-                packet.copyOf(maxBytes)
-            }
+            val queue = received
+            if (queue != null && queue.readable) return queue.take(maxBytes)
+            if (closed) return ByteArray(0)
+            // A short recv timeout is just a poll. Only a persistent hole fails the stream.
+            IphoneUsbException.TimedOut(
+                "USBMUX TCP gap timeout port=$destinationPort expected=${nextAcknowledgement.toUInt()}",
+            ).also(::failLocked)
         }
+        resetPeer()
+        host.diagnostic(gapFailure.message.orEmpty())
+        throw gapFailure
     }
 
     override fun close() {
@@ -485,20 +495,23 @@ class Iap2UsbMuxTcpConnection internal constructor(
     }
 
     internal fun abort() {
-        val shouldSendReset = synchronized(stateLock) {
+        synchronized(stateLock) {
             if (closed) return
             closed = true
             stateLock.notifyAll()
-            true
         }
-        if (shouldSendReset) {
-            try {
-                sendControl(TCP_RST or TCP_ACK)
-            } catch (_: IphoneUsbException) {
-                // A failed reset cannot make the local connection usable again.
-            }
+        resetPeer()
+    }
+
+    // Never hold stateLock during USB I/O or while acquiring writeLock.
+    private fun resetPeer() {
+        try {
+            sendControl(TCP_RST or TCP_ACK)
+        } catch (_: IphoneUsbException) {
+            // A failed reset cannot make the local connection usable again.
+        } finally {
+            host.removeConnection(this)
         }
-        host.removeConnection(this)
     }
 
     internal fun closeFromHost(error: IphoneUsbException? = null) = synchronized(stateLock) {
@@ -508,52 +521,72 @@ class Iap2UsbMuxTcpConnection internal constructor(
         stateLock.notifyAll()
     }
 
+    private fun failLocked(error: IphoneUsbException) {
+        failure = error
+        received = null
+        closed = true
+        stateLock.notifyAll()
+    }
+
     internal fun onPacket(flags: Int, sequence: Int, payload: ByteArray) {
         if ((flags and TCP_RST) != 0) {
             synchronized(stateLock) {
-                failure = IphoneUsbException.DeviceUnavailable("USBMUX TCP connection was reset by the peer")
-                closed = true
-                stateLock.notifyAll()
+                if (closed) return
+                failLocked(IphoneUsbException.DeviceUnavailable("USBMUX TCP connection was reset by the peer"))
             }
             host.removeConnection(this)
             return
         }
-        if ((flags and TCP_SYN) != 0 && (flags and TCP_ACK) != 0) {
-            synchronized(stateLock) {
-                if (closed) return
-                nextSequence += 1
-                nextAcknowledgement = sequence + 1
+        val syn = (flags and TCP_SYN) != 0
+        val fin = (flags and TCP_FIN) != 0
+        if (!syn && !fin && payload.isEmpty()) return
+        var diagnostic: String? = null
+        var reset = false
+        var finished = false
+        synchronized(stateLock) {
+            if (closed) return
+            if (syn) {
+                if ((flags and TCP_ACK) == 0) return
+                if (received == null) {
+                    nextSequence++
+                    nextAcknowledgement = sequence + 1
+                    received = UsbMuxReceiveQueue(nextAcknowledgement)
+                }
             }
+            // Ignore stale data before the SYN+ACK. A repeated SYN+ACK must never rewind
+            // the receive stream or consume another local sequence number.
+            val queue = received ?: return
+            if (payload.isNotEmpty() || fin) {
+                try {
+                    val dataSequence = if (syn) sequence + 1 else sequence
+                    diagnostic = queue.accept(dataSequence, payload, fin, System.nanoTime())
+                    nextAcknowledgement = queue.acknowledgement
+                    finished = queue.finished
+                    if (finished) closed = true
+                    stateLock.notifyAll()
+                } catch (error: IphoneUsbException.Protocol) {
+                    // Fail only this port. Keep the last ACK for the reset, even on a partial overlap.
+                    failLocked(error)
+                    diagnostic = error.message
+                    reset = true
+                }
+            }
+        }
+        if (reset) {
+            resetPeer()
+        } else {
             sendControl(TCP_ACK)
+            if (finished) host.removeConnection(this)
+        }
+        if (syn && !reset) {
             synchronized(stateLock) {
                 if (!closed) {
                     connected = true
                     stateLock.notifyAll()
                 }
             }
-            return
         }
-        if (payload.isNotEmpty()) {
-            synchronized(stateLock) {
-                if (closed) return
-                nextAcknowledgement += payload.size
-                received.addLast(payload)
-                stateLock.notifyAll()
-            }
-            sendControl(TCP_ACK)
-        }
-        if ((flags and TCP_FIN) != 0) {
-            synchronized(stateLock) {
-                if (closed) return
-                nextAcknowledgement += 1
-            }
-            sendControl(TCP_ACK)
-            synchronized(stateLock) {
-                closed = true
-                stateLock.notifyAll()
-            }
-            host.removeConnection(this)
-        }
+        diagnostic?.let { host.diagnostic("$it port=$destinationPort") }
     }
 
     private fun sendControl(flags: Int) = synchronized(writeLock) {

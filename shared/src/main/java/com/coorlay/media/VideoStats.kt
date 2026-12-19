@@ -21,6 +21,7 @@ internal class VideoStats(
     private var touchSamples = 0
     private var touchLatencySumNs = 0L
     private var maxTouchLatencyNs = 0L
+    private var maxTouchSendNs = 0L
     private val decodeMicros = IntArray(1024)
     private var decodeSamples = 0
     private var late = 0
@@ -28,21 +29,33 @@ internal class VideoStats(
     private var maxHeld = 0
     private var pacingDelayNanos = 0L
 
-    @Synchronized fun onReceived(size: Int) {
+    // The phone and head unit have different clock origins. Use the fastest transit of
+    // this window and the previous minute as a baseline for relative delay (DiPlay #1396).
+    private val transitFloors = LongArray(12) { Long.MAX_VALUE }
+    private var floorIndex = 0
+    private var minTransitNs = Long.MAX_VALUE
+    private var maxTransitNs = Long.MIN_VALUE
+
+    @Synchronized fun onReceived(size: Int, senderNanos: Long = 0L, arrivalNanos: Long = 0L) {
+        if (senderNanos > 0 && arrivalNanos > 0) {
+            val transit = arrivalNanos - senderNanos
+            minTransitNs = minOf(minTransitNs, transit)
+            maxTransitNs = maxOf(maxTransitNs, transit)
+        }
         val now = nanoTime()
         val gap = now - lastArrivalNs
         if (lastArrivalNs != 0L && gap < IDLE_GAP_NS) maxArrivalGapNs = maxOf(maxArrivalGapNs, gap)
         else if (lastArrivalNs != 0L) { longGaps++; maxLongGapNs = maxOf(maxLongGapNs, gap) }
         lastArrivalNs = now
-        // Touches only change the main screen; a second stream must not consume their samples.
-        val touchLatency = if (label.isEmpty()) TouchLatencyProbe.onFrame(now) else -1L
-        if (touchLatency >= 0) {
-            touchSamples++
-            touchLatencySumNs += touchLatency
-            maxTouchLatencyNs = maxOf(maxTouchLatencyNs, touchLatency)
-        }
         received++
         bytes += size
+    }
+
+    @Synchronized fun onTouchLatency(latencyNs: Long, maxSendNs: Long) {
+        touchSamples++
+        touchLatencySumNs += latencyNs
+        maxTouchLatencyNs = maxOf(maxTouchLatencyNs, latencyNs)
+        maxTouchSendNs = maxOf(maxTouchSendNs, maxSendNs)
     }
 
     @Synchronized fun onRendered() { rendered++ }
@@ -76,6 +89,19 @@ internal class VideoStats(
         return " decode p50=%dms p90=%dms".format(percentileMs(50), percentileMs(90)) + pacing
     }
 
+    private fun senderLagSummary(): String {
+        val low = minTransitNs
+        val high = maxTransitNs
+        minTransitNs = Long.MAX_VALUE
+        maxTransitNs = Long.MIN_VALUE
+        val floor = minOf(low, transitFloors.min())
+        transitFloors[floorIndex] = low
+        floorIndex = (floorIndex + 1) % transitFloors.size
+        if (low == Long.MAX_VALUE) return ""
+        fun lagMs(transit: Long) = ((transit - floor) / 1_000_000).coerceIn(0L, 999_999L)
+        return " senderLag min=${lagMs(low)}ms max=${lagMs(high)}ms"
+    }
+
     @Synchronized fun logIfDue(): String? {
         val now = nanoTime()
         val elapsedNs = now - windowStartNs
@@ -88,10 +114,10 @@ internal class VideoStats(
             "touch2frame avg=%dms max=%dms n=%d touchSendMax=%dms").format(
             received / seconds, rendered / seconds, maxArrivalGapNs / 1_000_000,
             (bytes * 8 / 1000 / seconds).toLong(), recoveries,
-            touchAvgMs, maxTouchLatencyNs / 1_000_000, touchSamples, TouchLatencyProbe.maxSendNs / 1_000_000,
+            touchAvgMs, maxTouchLatencyNs / 1_000_000, touchSamples, maxTouchSendNs / 1_000_000,
         ) + " longGaps=%d longGapMax=%dms sinceLastFrame=%dms".format(longGaps, maxLongGapNs / 1_000_000,
-            if (lastArrivalNs == 0L) -1 else (now - lastArrivalNs) / 1_000_000) + decodeSummary()
-        TouchLatencyProbe.maxSendNs = 0
+            if (lastArrivalNs == 0L) -1 else (now - lastArrivalNs) / 1_000_000) + decodeSummary() + senderLagSummary()
+        maxTouchSendNs = 0
         if (logcat) Log.i(TAG, line)
         windowStartNs = now
         received = 0; rendered = 0; recoveries = 0; bytes = 0; maxArrivalGapNs = 0; longGaps = 0; maxLongGapNs = 0

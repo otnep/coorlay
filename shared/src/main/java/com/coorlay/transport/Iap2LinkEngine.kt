@@ -122,6 +122,8 @@ class Iap2LinkEngine(
     private var state = State.IDLE
     private var peerSynchronization = localSynchronization()
     private var peerSynchronizationReceived = false
+    // Until the first in-order payload the phone may still be waiting for our SYN+ACK response.
+    private var peerSynchronizationSequence: Int? = null
     private var sentSequence = INITIAL_SEQUENCE
     private var lastSentAcknowledged: Int? = null
     private var lastReceivedInOrder = 0
@@ -319,7 +321,7 @@ class Iap2LinkEngine(
         }
         if ((header.control and CONTROL_SYNCHRONIZE) != 0) {
             SynchronizationPayload.decode(payload ?: ByteArray(0))?.let {
-                handleSynchronization(it, header.sequence)
+                handleSynchronization(it, header.sequence, (header.control and CONTROL_ACKNOWLEDGEMENT) != 0)
             }
         }
         if ((header.control and CONTROL_ACKNOWLEDGEMENT) != 0) {
@@ -341,10 +343,16 @@ class Iap2LinkEngine(
         }
     }
 
-    private fun handleSynchronization(sync: SynchronizationPayload, sequence: Int) {
+    private fun handleSynchronization(sync: SynchronizationPayload, sequence: Int, acknowledges: Boolean) {
+        // DiPlay #1280. Repeat only the ACK, without restarting identification or renegotiating limits.
+        if (state == State.NORMAL && acknowledges && sequence == peerSynchronizationSequence && sync == peerSynchronization) {
+            sendAcknowledgement()
+            return
+        }
         if (state != State.NEGOTIATING) return
         peerSynchronization = sync
         peerSynchronizationReceived = true
+        peerSynchronizationSequence = sequence
         lastReceivedInOrder = sequence
         lastAcknowledgedReceived = sequence
         sendAcknowledgement()
@@ -427,6 +435,7 @@ class Iap2LinkEngine(
         while (outOfOrder.isNotEmpty() && sequenceDistance(outOfOrder.first().sequence, lastReceivedInOrder) == 1) {
             val inOrder = outOfOrder.removeAt(0)
             lastReceivedInOrder = inOrder.sequence
+            peerSynchronizationSequence = null
             if (inOrder.sessionId == CONTROL_SESSION_ID) enqueueEvent(Event.Control(inOrder.payload))
         }
 

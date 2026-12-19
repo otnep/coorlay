@@ -46,6 +46,7 @@ internal object HeadUnitNetwork {
 
 /** UI thread. Keep the network used by this attempt until it is released, even if Settings changes. */
 internal class SessionHotspot(private val stop: (HotspotSettings) -> Unit) {
+    val recovery = HotspotRecovery()
     var settings: HotspotSettings? = null
         private set
 
@@ -58,6 +59,7 @@ internal class SessionHotspot(private val stop: (HotspotSettings) -> Unit) {
     }
 
     fun release() {
+        recovery.reset()
         val current = settings ?: return
         settings = null
         stop(current)
@@ -148,7 +150,8 @@ object LegacySoftAp {
     }
 
     @Suppress("DEPRECATION")
-    fun start(context: Context, settings: HotspotSettings, cancelled: () -> Boolean, report: (String) -> Unit): HotspotResult {
+    internal fun start(context: Context, settings: HotspotSettings, cancelled: () -> Boolean,
+        recovery: H50Hotspot? = null, report: (String) -> Unit): HotspotResult {
         check(Build.VERSION.SDK_INT <= 18) { tr("Прямое управление точкой предназначено для Android 4.3 ГУ", "Direct hotspot control is meant for the Android 4.3 head unit") }
         val config = configuration(settings)
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -173,6 +176,19 @@ object LegacySoftAp {
         report("HOTSPOT configure $settings security=WPA2-PSK/CCMP")
         report("HOTSPOT Neusoft maxNumSta=" + (OemSoftApConfiguration.stationLimit(config) ?: "field unavailable on this Android"))
         if (state() != 11) {
+            if (recovery != null) {
+                // A station could have joined during teardown or the retry delay. Verify again
+                // on the hotspot worker immediately before touching a running AP.
+                val sample = recovery.sample(context)
+                val actual = getConfig.invoke(wifi) as? WifiConfiguration
+                val match = verify(actual, settings)
+                active()
+                if (!sample.canRestart || match != "MATCH" || state() != 13) {
+                    report("H50 hotspot restart skipped stage=${sample.stage} clients=${sample.clients ?: "unknown"} credential=$match")
+                    return HotspotResult(true)
+                }
+                report("H50 hotspot restarting once after AirPlay timeout, clients=0")
+            }
             active()
             check(setEnabled.invoke(wifi, null, false) != false) { tr("Android отклонил остановку прежней точки", "Android refused to stop the previous hotspot") }
             awaitState(11)

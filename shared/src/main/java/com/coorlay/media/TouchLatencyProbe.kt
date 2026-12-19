@@ -1,20 +1,32 @@
 package com.coorlay.media
 
-/** Diagnostic link between the touch uplink and the next video frame, read by [VideoStats]. */
-internal object TouchLatencyProbe {
-    @Volatile private var pendingTouchNs = 0L
-    @Volatile var maxSendNs = 0L
+/** Per AirPlay session. Only an actual main-screen frame can satisfy an outstanding touch. */
+internal class TouchLatencyProbe {
+    data class Sample(val latencyNs: Long, val maxSendNs: Long)
+    private var pendingTouchNs = 0L
+    private var maxSendNs = 0L
+    private var requested = false
+    private var lastRequestNs: Long? = null
 
-    fun onTouchSent(sentAtNs: Long, sendDurationNs: Long) {
+    @Synchronized fun onTouchSent(sentAtNs: Long, sendDurationNs: Long) {
         if (pendingTouchNs == 0L) pendingTouchNs = sentAtNs
         if (sendDurationNs > maxSendNs) maxSendNs = sendDurationNs
     }
 
-    /** Returns touch-to-frame latency for the first frame after a touch, or -1. */
-    fun onFrame(nowNs: Long): Long {
+    /** One request per gap, at most once per ten seconds even across successive gestures. */
+    @Synchronized fun requestRefresh(nowNs: Long): Boolean {
+        if (pendingTouchNs == 0L || requested || nowNs - pendingTouchNs < 2_000_000_000L) return false
+        lastRequestNs?.let { if (nowNs - it < 10_000_000_000L) return false }
+        requested = true
+        lastRequestNs = nowNs
+        return true
+    }
+
+    @Synchronized fun onFrame(nowNs: Long): Sample? {
         val touch = pendingTouchNs
-        if (touch == 0L) return -1
+        if (touch == 0L || nowNs < touch) return null
         pendingTouchNs = 0L
-        return nowNs - touch
+        requested = false
+        return Sample(nowNs - touch, maxSendNs).also { maxSendNs = 0L }
     }
 }

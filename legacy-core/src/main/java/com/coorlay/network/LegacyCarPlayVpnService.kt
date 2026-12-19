@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -90,15 +91,10 @@ class CarPlayVpnService : VpnService() {
             }
             require(hostMac.size == 6) { "hostMac must be 6 bytes" }
 
-            val tunFd = Builder()
-                .addAddress(linkLocal, LINK_PREFIX)
-                .addRoute(LINK_LOCAL_ROUTE, LINK_PREFIX)
-                .setSession(SESSION_NAME)
-                .setMtu(TUN_MTU)
-                .establish()
-                ?: throw IOException("VpnService.establish returned null")
+            val vpn = establishUsbVpn(linkLocal, Build.DISPLAY.orEmpty(), onDiagnostic) { Builder() }
+            val tunFd = vpn.descriptor
             tun = tunFd
-            onDiagnostic("VPN established address=$linkLocal/$LINK_PREFIX mtu=$TUN_MTU fd=${tunFd.fd}")
+            onDiagnostic("VPN established address=$linkLocal/$USB_VPN_PREFIX mtu=$USB_VPN_MTU fd=${tunFd.fd}")
             val blocking = com.coorlay.transport.LegacyUsbNative.setBlocking(tunFd.fd)
             if (blocking < 0) throw IOException("Could not configure blocking VPN I/O: errno=${-blocking}")
 
@@ -112,6 +108,7 @@ class CarPlayVpnService : VpnService() {
             startAirPlayServer(
                 generation,
                 AirPlayAttachment(address, config, identity, pairings, mfi, listener, media, onDiagnostic),
+                verifyConnectedRoute = vpn.usesConnectedRoute,
             )
             AttachResult.Started
         } catch (error: Exception) {
@@ -173,6 +170,7 @@ class CarPlayVpnService : VpnService() {
     private fun startAirPlayServer(
         generation: Int,
         replacement: AirPlayAttachment,
+        verifyConnectedRoute: Boolean = false,
     ) {
         val bindPort = { port: Int ->
             val server = ServerSocket()
@@ -182,7 +180,9 @@ class CarPlayVpnService : VpnService() {
                 val address = replacement.address
                 val scoped = if (address is Inet6Address && address.isLinkLocalAddress) {
                     val iface = NetworkInterface.getByInetAddress(address)
-                    if (iface != null) Inet6Address.getByAddress(null, address.address, iface) else address
+                    val local = if (iface != null) Inet6Address.getByAddress(null, address.address, iface) else address
+                    if (verifyConnectedRoute) checkUsbVpnRoute(local, iface?.name, replacement.diagnostic)
+                    local
                 } else address
                 server.bind(InetSocketAddress(scoped, port))
                 server
@@ -192,7 +192,11 @@ class CarPlayVpnService : VpnService() {
             }
         }
         val server = if (tun != null) {
-            retryUsbListenerBind({ bindPort(replacement.config.port) }, report = replacement.diagnostic)
+            retryUsbListenerBind(
+                attempt = { bindPort(replacement.config.port) },
+                waitForRoute = verifyConnectedRoute,
+                report = replacement.diagnostic,
+            )
         } else {
             WirelessListenerPort.bind(replacement.config.port, replacement.diagnostic, bindPort)
         }
@@ -334,10 +338,6 @@ class CarPlayVpnService : VpnService() {
 
     companion object {
         private const val TAG = "coorlay-usb"
-        private const val LINK_PREFIX = 64
-        private const val LINK_LOCAL_ROUTE = "fe80::"
-        private const val SESSION_NAME = "coorlay CarPlay"
-        private const val TUN_MTU = 1500
 
         /** Returns the VPN consent intent, or null when consent is already granted. */
         fun prepare(context: Context): Intent? = VpnService.prepare(context)
