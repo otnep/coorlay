@@ -118,6 +118,7 @@ class CoorlayHomeView(context: Context, actions: List<() -> Unit>) : ViewGroup(c
         paint.setShadowLayer(TEXT_SHADOW_RADIUS, 0f, 3f, TEXT_SHADOW)
         paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
         paint.textSize = 96f
+        paint.textAlign = Paint.Align.LEFT
         val first = paint.measureText("coor")
         val second = paint.measureText("lay")
         val start = 945f - (first + second) / 2

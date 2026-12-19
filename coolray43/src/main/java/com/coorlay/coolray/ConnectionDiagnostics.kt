@@ -8,18 +8,16 @@ import android.net.wifi.WifiManager
 import java.io.File
 
 object ConnectionDiagnostics {
-    /** The driver's switches with the value in effect (stored, or the default when never changed). */
-    private val SWITCHES = listOf("autoConnect" to true, AUTO_WIRELESS to false, WIFI_DIRECT to true,
-        DETAILED_LOGS to BuildConfig.DETAILED_LOGS_DEFAULT)
-
     /** Every setting in the report (user, 2026-10-12): the switches first, then all other stored values. */
     fun settings(context: Context): List<String> {
         val stored = context.getSharedPreferences("coolray43", Context.MODE_PRIVATE).all
-        val result = SWITCHES.map { (key, default) ->
+        val switches = listOf("autoConnect" to true, AUTO_WIRELESS to false, WIFI_DIRECT to defaultWifiDirect(),
+            CALL_ECHO to true, DETAILED_LOGS to BuildConfig.DETAILED_LOGS_DEFAULT)
+        val result = switches.map { (key, default) ->
             val value = stored[key] as? Boolean
             "$key=${value ?: default}" + if (value == null) " (default)" else ""
         }.toMutableList()
-        val known = SWITCHES.map { it.first }.toSet()
+        val known = switches.map { it.first }.toSet()
         stored.keys.filter { it !in known }.sorted().forEach { key ->
             // The hotspot passphrase is never written out; its length shows whether one is set.
             result += if (key == "password") "password=<${(stored[key] as? String).orEmpty().length} characters>" else "$key=${stored[key]}"

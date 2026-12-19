@@ -123,11 +123,24 @@ sealed class CarPlayStatus {
     data class Failed(val message: String, val wifiResetRequired: Boolean = false) : CarPlayStatus()
 }
 
-internal fun isWirelessHandoffInProgress(
-    handoffRequested: Boolean,
-    tunnelActive: Boolean,
-    sessionActive: Boolean,
-): Boolean = handoffRequested || tunnelActive || sessionActive
+/** Only the Bluetooth bootstrap can go away while an AirPlay RECORD session remains live. */
+internal inline fun runBluetoothBootstrap(
+    airPlayActive: () -> Boolean,
+    linkClosed: () -> Boolean,
+    control: () -> Iap2WirelessControlTerminal,
+): Iap2WirelessControlTerminal {
+    val terminal = try {
+        control()
+    } catch (error: IOException) {
+        // The link pump can deliver the same EOF as an exception (e.g. "iAP2 link ended").
+        if (!linkClosed() || !airPlayActive()) throw error
+        return Iap2WirelessControlTerminal.CHANNEL_CLOSED
+    }
+    if (terminal == Iap2WirelessControlTerminal.CHANNEL_CLOSED && !airPlayActive()) {
+        throw IOException("Wireless CarPlay control channel closed before AirPlay was active")
+    }
+    return terminal
+}
 
 /**
  * Wires the complete wired or wireless CarPlay path: MFi coprocessor discovery, iPhone bring-up,
@@ -151,6 +164,7 @@ class CarPlayController(
     private val locationProvider: Iap2LocationProvider? = null,
     private val vehicleStatusProvider: com.coorlay.transport.VehicleStatusProvider? = null,
     private val wirelessBluetoothFactory: (() -> WirelessBluetoothTransport)? = null,
+    private val onBluetoothRelease: (stillReady: () -> Boolean) -> Unit = {},
 ) : Closeable {
     init {
         require(!config.locationReportingEnabled || locationProvider != null) {
@@ -235,12 +249,9 @@ class CarPlayController(
     @Volatile private var wirelessLocationRequest = Iap2LocationRequest()
     @Volatile private var vpnService: CarPlayVpnService? = null
     @Volatile private var vpnBound = false
-    private val wirelessHandoffRequested = AtomicBoolean(false)
     // Set when the iPhone opens any AirPlay TCP connection after StartSession (FirstTcpWatchdog, DiPlay 0.2.15).
     private val wirelessFirstTcpSeen = AtomicBoolean(false)
     private val wirelessFirstTcpArmed = AtomicBoolean(false)
-    private val wirelessTunnelReady = AtomicBoolean(false)
-    private val wirelessActiveReported = AtomicBoolean(false)
     private val wirelessGeneration = AtomicInteger(0)
     private val wirelessConnectionProof = WirelessConnectionProof<AirPlaySession>()
 
@@ -329,20 +340,6 @@ class CarPlayController(
             )
             // Who owns the main audio/screen after a changeModes is the key to source switching.
             if (type == "modesChanged") debugLog("AirPlay modesChanged ${params["resources"]} appStates=${params["appStates"]}")
-            if (
-                config.transport == CarPlayTransport.WIRELESS &&
-                !closed &&
-                activeSession === session &&
-                isBluetoothHandoffCommand(type) &&
-                wirelessHandoffRequested.compareAndSet(false, true)
-            ) {
-                debugLog(
-                    "wireless CarPlay Bluetooth handoff requested; " +
-                        "waiting for tunnel iAP2 readiness",
-                )
-                armWirelessHandoffWatchdog(wirelessGeneration.get())
-                maybeCompleteWirelessHandoff()
-            }
             uiListener?.onCommand(session, type, params)
         }
 
@@ -953,11 +950,8 @@ class CarPlayController(
     private fun startWireless() {
         availabilityPollGeneration.incrementAndGet()
         phase = Phase.WIRELESS
-        wirelessHandoffRequested.set(false)
-        wirelessTunnelReady.set(false)
         wirelessFirstTcpSeen.set(false)
         wirelessFirstTcpArmed.set(false)
-        wirelessActiveReported.set(false)
         onStatus(CarPlayStatus.StartingHotspot)
         val generation = wirelessGeneration.incrementAndGet()
         executor.execute {
@@ -1213,61 +1207,42 @@ class CarPlayController(
             wirelessIdentification = identification
             wirelessAirPlayEndpoint = endpoint
             wirelessLocationRequest = Iap2LocationRequest()
-            media.setIapTunnelHandler(::startWirelessTunnelControl)
+            media.setIapTunnelHandler { owner, stream -> startWirelessTunnelControl(generation, owner, stream) }
 
             onStatus(CarPlayStatus.RunningWireless)
             debugLog("wireless Bluetooth iAP2 control starting")
-            val result = Iap2WirelessControlClient(
-                session = channel,
-                mfi = Iap2MfiAuthenticationClient(mfi),
-            ).run(
-                identification = identification,
-                endpoint = endpoint,
-                timeoutMillis = controlLoopTimeoutMillis(),
-                locationProvider = locationProvider,
-                vehicleStatusProvider = vehicleStatusProvider,
-                locationRequest = wirelessLocationRequest,
-                onIncoming = ::onRouteFrame,
-                onProgress = { message ->
-                    debugLog(message)
-                    if (message == START_SESSION_PROGRESS) armWirelessFirstTcpWatchdog(generation)
-                },
-            )
-            if (isStaleWirelessRun(generation)) {
-                closeWirelessStack()
-                return
+            val terminal = runBluetoothBootstrap(
+                airPlayActive = { !isStaleWirelessRun(generation) && wirelessConnectionProof.active(generation) },
+                linkClosed = { channel.isClosed },
+            ) {
+                val result = Iap2WirelessControlClient(
+                    session = channel,
+                    mfi = Iap2MfiAuthenticationClient(mfi),
+                ).run(
+                    identification = identification,
+                    endpoint = endpoint,
+                    timeoutMillis = controlLoopTimeoutMillis(),
+                    locationProvider = locationProvider,
+                    vehicleStatusProvider = vehicleStatusProvider,
+                    locationRequest = wirelessLocationRequest,
+                    onIncoming = ::onRouteFrame,
+                    onProgress = { message ->
+                        debugLog(message)
+                        if (message == START_SESSION_PROGRESS) armWirelessFirstTcpWatchdog(generation)
+                    },
+                )
+                debugLog("wireless RFCOMM terminal=${result.terminal} iap2State=${result.stage} " +
+                    "carPlayStartSessions=${result.carPlayStartSessionsSent}")
+                result.terminal
             }
-            when (result.terminal) {
+            if (isStaleWirelessRun(generation)) return
+            when (terminal) {
                 Iap2WirelessControlTerminal.CHANNEL_CLOSED -> {
-                    debugLog(
-                        "wireless RFCOMM EOF: iap2State=${result.stage} " +
-                            "wirelessCarPlayAvailable=${result.wirelessCarPlayAvailableSeen} " +
-                            "transportIdentifier=${result.transportNotificationSeen} " +
-                            "carPlayStartSessions=${result.carPlayStartSessionsSent} " +
-                            "postTransportConfigs=${result.postTransportWiFiConfigurationsSent} " +
-                            "handoffRequested=${wirelessHandoffRequested.get()} " +
-                            "tunnelReady=${wirelessTunnelReady.get()} " +
-                            "wirelessActive=${wirelessActiveReported.get()}",
-                    )
-                    if (!wirelessActiveReported.get()) {
-                        val handoffInProgress = isWirelessHandoffInProgress(
-                            handoffRequested = wirelessHandoffRequested.get(),
-                            tunnelActive = wirelessTunnelChannel != null,
-                            sessionActive = activeSession != null,
-                        )
-                        if (!handoffInProgress) {
-                            throw IOException(
-                                "Wireless CarPlay control channel closed before tunnel iAP2 ready",
-                            )
-                        }
-                        debugLog(
-                            "wireless Bluetooth bootstrap closed during handoff; " +
-                                "keeping the Wi-Fi AirPlay tunnel alive",
-                        )
-                    }
+                    debugLog("wireless RFCOMM bootstrap ended; preserving the active Wi-Fi AirPlay session")
+                    closeBluetoothBootstrapTransport()
                 }
                 Iap2WirelessControlTerminal.TIMED_OUT ->
-                    if (!wirelessActiveReported.get()) {
+                    if (!wirelessConnectionProof.active(generation)) {
                         onStatus(CarPlayStatus.ControlEnded)
                     }
             }
@@ -1275,19 +1250,15 @@ class CarPlayController(
             if (closed || generation != wirelessGeneration.get()) {
                 return
             }
-            if (wirelessActiveReported.get() && error !is Error) {
-                debugLog("wireless RFCOMM control ended after tunnel handoff: ${error.message}")
-            } else {
-                debugLog("wireless bring-up failed", error)
-                closeWirelessStack()
-                if (error is Error) throw error
-                fail(error)
-            }
+            debugLog("wireless bring-up failed", error)
+            closeWirelessStack()
+            if (error is Error) throw error
+            fail(error)
         }
     }
 
-    private fun startWirelessTunnelControl(stream: BlockingDuplexByteStream): Boolean {
-        if (closed || config.transport != CarPlayTransport.WIRELESS) return false
+    private fun startWirelessTunnelControl(generation: Int, owner: AirPlaySession, stream: BlockingDuplexByteStream): Boolean {
+        if (isStaleWirelessRun(generation) || config.transport != CarPlayTransport.WIRELESS) return false
         val identification = wirelessIdentification ?: return false
         val endpoint = wirelessAirPlayEndpoint ?: return false
         val mfi = mfiSession?.client ?: return false
@@ -1305,8 +1276,23 @@ class CarPlayController(
             debugLog("Could not open the tunneled iAP2 link", error)
             return false
         }
-        wirelessTunnelChannel = channel
-        val generation = wirelessGeneration.get()
+        val previous = synchronized(wirelessConnectionProof) {
+            if (isStaleWirelessRun(generation)) {
+                closeBestEffort("stale iAP2 tunnel") { channel.close() }
+                return false
+            }
+            wirelessConnectionProof.tunnelClosed(generation)
+            wirelessTunnelChannel.also { wirelessTunnelChannel = channel }
+        }
+        if (previous != null) closeBestEffort("replaced iAP2 tunnel") { previous.close() }
+        fun current() = !isStaleWirelessRun(generation) && wirelessTunnelChannel === channel &&
+            (activeSession == null || activeSession === owner)
+        fun detach() = synchronized(wirelessConnectionProof) {
+            if (wirelessTunnelChannel === channel) {
+                wirelessTunnelChannel = null
+                wirelessConnectionProof.tunnelClosed(generation)
+            }
+        }
         debugLog("wireless iAP2 tunnel control starting")
         return try {
             tunnelExecutor.execute {
@@ -1324,12 +1310,15 @@ class CarPlayController(
                         locationRequest = wirelessLocationRequest,
                         continueLocationRequest = true,
                         onReady = {
-                            onWirelessTunnelReady(generation)
+                            synchronized(wirelessConnectionProof) {
+                                if (current() && !channel.isClosed) wirelessConnectionProof.authenticated(generation, owner)
+                            }
+                            maybeCompleteWirelessHandoff(generation, owner)
                         },
                         onIncoming = ::onRouteFrame,
                         onProgress = { message -> debugLog("iAP tunnel $message") },
                     )
-                    if (closed || generation != wirelessGeneration.get()) return@execute
+                    if (!current()) return@execute
                     when (result.terminal) {
                         Iap2WirelessControlTerminal.TIMED_OUT ->
                             onStatus(CarPlayStatus.ControlEnded)
@@ -1337,7 +1326,7 @@ class CarPlayController(
                             onStatus(CarPlayStatus.Failed("Wireless iAP2 tunnel closed"))
                     }
                 } catch (error: Throwable) {
-                    if (!closed && generation == wirelessGeneration.get()) {
+                    if (current()) {
                         debugLog("tunneled iAP2 control failed", error)
                         onStatus(
                             CarPlayStatus.Failed(
@@ -1346,12 +1335,12 @@ class CarPlayController(
                         )
                     }
                 } finally {
-                    if (wirelessTunnelChannel === channel) wirelessTunnelChannel = null
+                    detach()
                 }
             }
             true
         } catch (error: Throwable) {
-            if (wirelessTunnelChannel === channel) wirelessTunnelChannel = null
+            detach()
             closeBestEffort("tunneled iAP2 link") { channel.close() }
             debugLog("iAP2 tunnel executor rejected the link", error)
             false
@@ -1373,12 +1362,23 @@ class CarPlayController(
             override fun onSessionEnded(session: AirPlaySession) {
                 if (isStaleWirelessRun(generation)) return
                 wirelessConnectionProof.end(generation, session)
-                sessionListener.onSessionEnded(session)
+                if (activeSession === session) sessionListener.onSessionEnded(session)
+            }
+
+            override fun onCommand(session: AirPlaySession, type: String, params: Map<String, Any?>) {
+                if (isStaleWirelessRun(generation) || activeSession !== session) return
+                if (isBluetoothHandoffCommand(type) && wirelessConnectionProof.request(generation, session)) {
+                    debugLog("wireless CarPlay Bluetooth handoff requested; waiting for tunnel iAP2 readiness")
+                    armWirelessHandoffWatchdog(generation, session)
+                    maybeCompleteWirelessHandoff(generation, session)
+                }
+                sessionListener.onCommand(session, type, params)
             }
 
             override fun onVideoFrameRendered(session: AirPlaySession) {
                 if (isStaleWirelessRun(generation) || activeSession !== session) return
                 wirelessConnectionProof.rendered(generation, session)
+                maybeCompleteWirelessHandoff(generation, session)
             }
 
             // Passed on explicitly: without these the car's video player never opened over Wi-Fi.
@@ -1389,44 +1389,23 @@ class CarPlayController(
                 sessionListener.onVideoPlaybackUiRequested(session)
         }
 
-    private fun onWirelessTunnelReady(generation: Int) {
-        if (
-            closed ||
-            phase != Phase.WIRELESS ||
-            generation != wirelessGeneration.get()
-        ) {
-            return
-        }
-        wirelessTunnelReady.set(true)
-        wirelessConnectionProof.authenticated(generation)
-        debugLog(
-            "wireless iAP2 tunnel ready; " +
-                "handoffRequested=${wirelessHandoffRequested.get()}",
-        )
-        maybeCompleteWirelessHandoff()
-    }
-
-    private fun maybeCompleteWirelessHandoff() {
-        if (!wirelessHandoffRequested.get() || !wirelessTunnelReady.get()) return
-        if (!wirelessActiveReported.compareAndSet(false, true)) return
-        val generation = wirelessGeneration.get()
-        Thread(
-            {
-                if (
-                    closed ||
-                    phase != Phase.WIRELESS ||
-                    generation != wirelessGeneration.get()
-                ) {
-                    return@Thread
-                }
+    private fun maybeCompleteWirelessHandoff(generation: Int, session: AirPlaySession) {
+        val channel = wirelessTunnelChannel ?: return
+        fun current() = !isStaleWirelessRun(generation) && activeSession === session &&
+            wirelessTunnelChannel === channel && !channel.isClosed
+        fun ready() = current() && wirelessConnectionProof.handedOff(generation, session)
+        if (!current()) return
+        if (wirelessConnectionProof.takeHandoff(generation, session)) {
+            Thread({
+                if (!ready()) return@Thread
                 debugLog("wireless handoff ready; closing Bluetooth bootstrap transport")
                 closeBluetoothBootstrapTransport()
-                onStatus(CarPlayStatus.WirelessActive)
-            },
-            "coorlay-wireless-handoff",
-        ).apply {
-            isDaemon = true
-            start()
+                if (ready()) onStatus(CarPlayStatus.WirelessActive)
+            }, "coorlay-wireless-handoff").apply { isDaemon = true; start() }
+        }
+        // WirelessActive can also be emitted by the video-only watchdog. It is not a power-off permit.
+        if (wirelessConnectionProof.takePowerOff(generation, session)) {
+            mainHandler.post { if (ready()) onBluetoothRelease(::ready) }
         }
     }
 
@@ -1465,29 +1444,15 @@ class CarPlayController(
         )
     }
 
-    private fun armWirelessHandoffWatchdog(generation: Int) {
+    private fun armWirelessHandoffWatchdog(generation: Int, session: AirPlaySession) {
+        fun waiting() = !isStaleWirelessRun(generation) && wirelessConnectionProof.waiting(generation, session)
         mainHandler.postDelayed(
             {
-                if (
-                    closed ||
-                    phase != Phase.WIRELESS ||
-                    generation != wirelessGeneration.get() ||
-                    !wirelessHandoffRequested.get() ||
-                    wirelessActiveReported.get()
-                ) {
-                    return@postDelayed
-                }
+                if (!waiting()) return@postDelayed
                 debugLog("wireless handoff timed out waiting for tunnel iAP2 readiness")
                 Thread(
                     {
-                        if (
-                            closed ||
-                            phase != Phase.WIRELESS ||
-                            generation != wirelessGeneration.get() ||
-                            wirelessActiveReported.get()
-                        ) {
-                            return@Thread
-                        }
+                        if (!waiting()) return@Thread
                         if (wirelessConnectionProof.hasRenderedFrame(generation)) {
                             // Some iPhones/firmware combinations establish video but never
                             // request the type-130 iAP2 tunnel. Do not tear down a proven live
@@ -1513,7 +1478,7 @@ class CarPlayController(
         )
     }
 
-    private fun closeBluetoothBootstrapTransport() {
+    @Synchronized private fun closeBluetoothBootstrapTransport() {
         val activeCsm = csm
         csm = null
         if (activeCsm != null) closeBestEffort("wireless CSM") { activeCsm.close() }
@@ -2072,11 +2037,8 @@ class CarPlayController(
         if (activeHotspot != null) closeBestEffort("wireless hotspot") { activeHotspot.close() }
         wirelessIdentification = null
         wirelessAirPlayEndpoint = null
-        wirelessHandoffRequested.set(false)
-        wirelessTunnelReady.set(false)
         wirelessFirstTcpSeen.set(false)
         wirelessFirstTcpArmed.set(false)
-        wirelessActiveReported.set(false)
 
         if (service != null) closeBestEffort("AirPlay service") { service.detach() }
     }

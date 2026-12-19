@@ -18,13 +18,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-/** Minimal API-18 client for the verified Neusoft 0.6800 Binder contract. */
+/** The H50.00032 NF service uses the same package, action, descriptors and transaction IDs as H30. */
 object OemBluetoothControl {
     internal const val MANAGER = "com.neusoft.geely.btphone.service.IBtPhoneManager"
     internal const val SETTINGS = "com.ecarx.xui.adaptapi.bt1.settings.IBtSettings"
     internal const val CALLBACK = "com.ecarx.xui.adaptapi.bt1.settings.IBtSettingsCallback"
     private const val PACKAGE = "com.neusoft.geely.btphone"
-    private const val SERVICE = "$PACKAGE.service.BtManagerService"
+    private val services = listOf("$PACKAGE.service.BtManagerService", "$PACKAGE.nf.service.BtManagerService")
     private const val ACTION = "$PACKAGE.service.BtPhoneManagerService"
     private const val DEADLINE_MS = 12_000L
     /** IBtSettings.getState (transaction 19) values of the ECARX/Neusoft Bluetooth service. */
@@ -51,12 +51,22 @@ object OemBluetoothControl {
             (error?.let { "; $it" } ?: "") + "; Android RFCOMM not confirmed by this"
     }
 
-    fun isAvailable(context: Context): Boolean = try {
-        val info = context.packageManager.getServiceInfo(ComponentName(PACKAGE, SERVICE), 0)
-        info.enabled && info.applicationInfo.enabled && info.exported &&
-            (info.permission == null || context.packageManager.checkPermission(
-                info.permission, context.packageName) == PackageManager.PERMISSION_GRANTED)
-    } catch (_: Exception) { false }
+    internal fun service(context: Context): ComponentName? {
+        val pm = context.packageManager
+        for (name in services) {
+            val component = ComponentName(PACKAGE, name)
+            val accessible = try {
+                val info = pm.getServiceInfo(component, 0)
+                info.enabled && info.applicationInfo.enabled && info.exported &&
+                    (info.permission == null || pm.checkPermission(info.permission, context.packageName) ==
+                        PackageManager.PERMISSION_GRANTED)
+            } catch (_: Exception) { false }
+            if (accessible) return component
+        }
+        return null
+    }
+
+    fun isAvailable(context: Context): Boolean = service(context) != null
 
     /**
      * Call on a background worker. Binding/callback delivery/unbinding use the main Looper. [enable] false turns the
@@ -65,6 +75,7 @@ object OemBluetoothControl {
     fun request(context: Context, cancelled: () -> Boolean = { false }, enable: Boolean = true, report: (String) -> Unit): Result {
         check(Looper.myLooper() != Looper.getMainLooper()) { "OEM Bluetooth request requires a worker" }
         val app = context.applicationContext ?: context
+        val component = service(app) ?: return Result(error = "OEM Bluetooth service unavailable")
         return execute(DEADLINE_MS, cancelled, report, enable) { call ->
             val handler = Handler(Looper.getMainLooper())
             val connected = CountDownLatch(1)
@@ -94,9 +105,9 @@ object OemBluetoothControl {
             handler.post {
                 if (!call.closed.get()) {
                     try {
-                        bound = app.bindService(Intent(ACTION).setComponent(ComponentName(PACKAGE, SERVICE)),
+                        bound = app.bindService(Intent(ACTION).setComponent(component),
                             connection, Context.BIND_AUTO_CREATE)
-                        report("OEM BT bind accepted=$bound")
+                        report("OEM BT bind accepted=$bound service=${component.className}")
                         if (!bound) {
                             bindFailure.set(IllegalStateException("bind rejected"))
                             connected.countDown()

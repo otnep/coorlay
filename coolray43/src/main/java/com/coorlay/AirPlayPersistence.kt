@@ -54,7 +54,6 @@ object AirPlayPersistence {
     private const val KEY_MANUFACTURER = "manufacturer"
     private const val KEY_MODEL = "model"
     private const val KEY_OEM_LABEL = "oem_label"
-    private const val KEY_FPS = "display_fps"
     private const val KEY_MEDIA_BUFFER_MS = "media_buffer_ms"
     private const val KEY_CLUSTER_MAP = "cluster_map_enabled"
     private const val KEY_CLUSTER_MAP_SCALE = "cluster_map_scale_percent"
@@ -382,11 +381,6 @@ object AirPlayPersistence {
             .apply()
     }
 
-    fun loadFps(context: Context): Int = AirPlayDisplaySettings.sanitizeFps(
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_FPS, 30),
-    )
-
     fun loadMediaBufferMillis(context: Context): Int = com.coorlay.media.MediaAudioBuffer.sanitize(
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_MEDIA_BUFFER_MS, com.coorlay.media.MediaAudioBuffer.DEFAULT_MILLIS),
@@ -395,12 +389,6 @@ object AirPlayPersistence {
     fun saveMediaBufferMillis(context: Context, millis: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt(KEY_MEDIA_BUFFER_MS, com.coorlay.media.MediaAudioBuffer.sanitize(millis)).apply()
-    }
-
-    fun saveFps(context: Context, fps: Int) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putInt(KEY_FPS, AirPlayDisplaySettings.sanitizeFps(fps))
-            .apply()
     }
 
     fun loadWidthPhysicalMm(context: Context): Int =

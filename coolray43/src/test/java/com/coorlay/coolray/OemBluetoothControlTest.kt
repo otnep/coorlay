@@ -42,6 +42,19 @@ class OemBluetoothControlTest {
         assertEquals(300, result.state)
         assertEquals(1, settings.disables.get())
         assertEquals(0, settings.enables.get())
+        val restored = OemBluetoothControl.requestForTest(Manager(settings), timeoutMs = 2000, enable = true)
+        assertNull(restored.error)
+        assertEquals(true, restored.enabled)
+        assertEquals(1, settings.enables.get())
+    }
+
+    @Test fun handoffRevokedDuringBinderSetupNeverDisablesBluetooth() {
+        val revoked = AtomicBoolean()
+        val settings = RadioSettings(initiallyOn = true, onRegister = { revoked.set(true) })
+        val result = OemBluetoothControl.requestForTest(Manager(settings), cancelled = revoked::get, enable = false)
+        assertNotNull(result.error)
+        assertEquals(0, settings.disables.get())
+        awaitUnregistered(settings)
     }
 
     @Test fun aRefusedTurnOffDuringACallIsReportedAndNotRetriedInPlace() {
@@ -185,7 +198,7 @@ class OemBluetoothControlTest {
                 2 -> { callback = data.readStrongBinder(); assertNotNull(callback)
                     registers.incrementAndGet(); onRegister(); reply.writeInt(1) }
                 3 -> { assertSame(callback, data.readStrongBinder()); unregisters.incrementAndGet(); reply.writeInt(1) }
-                1 -> { assertEquals(1, registers.get()); readyGate?.await()
+                1 -> { assertEquals(unregisters.get() + 1, registers.get()); readyGate?.await()
                     reply.writeInt(if (readyReads.incrementAndGet() >= readyAfter) 1 else 0) }
                 5 -> { val wanted = data.readInt() == 1; assertTrue(readyReads.get() >= readyAfter)
                     if (wanted) enables.incrementAndGet() else disables.incrementAndGet()

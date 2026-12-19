@@ -64,18 +64,20 @@ class CarPlayMediaEngine(
         val format: AudioFormat,
         val connectionId: Any?,
         val playoutLatencyMs: Int,
+        val microphone: MicrophoneConfig?,
+        val callInputRequested: Boolean,
+        var microphoneStarted: Boolean = false,
         @Volatile var firstSample: Int? = null,
         @Volatile var originNs: Long? = null,
     )
 
     private data class PendingIapTunnel(
         val bridge: AirPlayIapTunnelStream,
-        val handler: (BlockingDuplexByteStream) -> Boolean,
+        val handler: (AirPlaySession, BlockingDuplexByteStream) -> Boolean,
     )
 
     private val streams = ConcurrentHashMap<StreamKey, Closeable>()
     private val audioMeta = ConcurrentHashMap<StreamKey, AudioMeta>()
-    private val pendingMicrophone = ConcurrentHashMap<StreamKey, MicrophoneConfig>()
     private val audioCaptures = ConcurrentHashMap<StreamKey, AudioPacketCapture>()
     private val pendingIapTunnels = ConcurrentHashMap<AirPlaySession, PendingIapTunnel>()
     private val videoSettingsChannels = ConcurrentHashMap<AirPlaySession, VideoSettingsChannel>()
@@ -83,9 +85,9 @@ class CarPlayMediaEngine(
     private val bufferedStreams = ConcurrentHashMap<AirPlaySession, BufferedStream>()
     private class BufferedStream(val stream: BufferedAudioStream, val connectionId: Any?)
     @Volatile private var nextRemoteControlStreamId = FIRST_REMOTE_CONTROL_STREAM_ID
-    @Volatile private var iapTunnelHandler: ((BlockingDuplexByteStream) -> Boolean)? = null
+    @Volatile private var iapTunnelHandler: ((AirPlaySession, BlockingDuplexByteStream) -> Boolean)? = null
 
-    override fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {
+    override fun setIapTunnelHandler(handler: ((AirPlaySession, BlockingDuplexByteStream) -> Boolean)?) {
         iapTunnelHandler = handler
     }
 
@@ -137,17 +139,14 @@ class CarPlayMediaEngine(
         return port
     }
 
+    @Synchronized
     override fun onAudio(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Map<String, Any?>? {
         val audioType = stream["audioType"]?.toString()?.lowercase() ?: "default"
         // Concurrent streams may share a type (e.g. music, guidance and Siri can all arrive as
         // type 100); only the same (type, audioType) pair replaces a previous stream.
         val streamKey = StreamKey(session, type, audioType)
         val streamId = AudioStreamId(type, audioType)
-        streams.remove(streamKey)?.close()
-        audioMeta.remove(streamKey)
-        audioCaptures.remove(streamKey)?.close()
-        if (pendingMicrophone.remove(streamKey) != null) sink.onMicrophoneStopped(streamId)
-        sink.onAudioStopped(streamId)
+        stopAudio(streamKey)
 
         val key = outputKey(session, stream) ?: return null
         val format = AudioStreamCodec.fromFormatBits(
@@ -155,6 +154,11 @@ class CarPlayMediaEngine(
             type,
             audioType,
         )
+        val pcmCall = audioType == "telephony" && format.codec == AudioCodecKind.LPCM
+        if (audioType == "telephony") {
+            session.logDebug("CALL playback setup type=$type codec=${format.codec} " +
+                "rate=${format.decodeRate} channels=${format.channels}")
+        }
         Log.i(
             TAG,
             "airplay audio format type=$type audioType=$audioType codec=${format.codec} " +
@@ -163,24 +167,39 @@ class CarPlayMediaEngine(
         )
         val connectionId = stream["streamConnectionID"]
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
-        val meta = AudioMeta(type, format, connectionId, latencyMs)
-        val microphone = microphoneConfig(session, type, stream, format)
-        if (microphone != null) pendingMicrophone[streamKey] = microphone
+        val input = stream["input"]
+        val wantsInput = input == true || (input as? Number)?.toInt() == 1
+        val microphone = if (input == null || wantsInput) microphoneConfig(session, type, stream, format) else null
+        val meta = AudioMeta(type, format, connectionId, latencyMs, microphone, audioType == "telephony" && wantsInput)
 
         val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
         if (capture != null) audioCaptures[streamKey] = capture
         val audio = AudioStream(key, type, session::logDebug)
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
+                private var lastPcmCallSample: Int? = null
+
                 override fun onStarted(firstSample: Int) {
-                    meta.firstSample = firstSample
-                    meta.originNs = System.nanoTime()
-                    sink.onAudioStarted(streamId, format, firstSample)
-                    microphone?.let { sink.onMicrophoneStarted(streamId, it) }
+                    synchronized(this@CarPlayMediaEngine) {
+                        if (audioMeta[streamKey] !== meta) return
+                        meta.firstSample = firstSample
+                        meta.originNs = System.nanoTime()
+                        sink.onAudioStarted(streamId, format, firstSample)
+                        // Siri and older peers without an explicit input request still start on authenticated RTP.
+                        if (!meta.callInputRequested) startMicrophone(streamId, meta)
+                    }
                 }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) =
+                override fun onRtp(rtp: ByteArray, sample: Int) {
+                    if (audioMeta[streamKey] !== meta) return
+                    if (pcmCall) {
+                        // LPCM plays in arrival order. Skip stale audio, comparing RTP timestamps modulo 2^32.
+                        val previous = lastPcmCallSample
+                        if (previous != null && sample - previous <= 0) return
+                        lastPcmCallSample = sample
+                    }
                     sink.onAudioRtp(streamId, format, rtp, sample)
+                }
 
                 override fun onPacket(
                     wire: ByteArray,
@@ -361,10 +380,24 @@ class CarPlayMediaEngine(
             }
     }
 
+    private fun startMicrophone(id: AudioStreamId, meta: AudioMeta) {
+        val config = meta.microphone ?: return
+        if (meta.microphoneStarted) return
+        meta.microphoneStarted = true
+        sink.onMicrophoneStarted(id, config)
+    }
+
     override fun onSetupResponseSent(session: AirPlaySession) {
+        // A silent peer can withhold RTP indefinitely. Start the bounded playback wait after
+        // flushing SETUP, leaving the renderer and feedback clock tied to the first real packet.
+        synchronized(this) {
+            val key = StreamKey(session, STREAM_TYPE_MAIN_AUDIO, "telephony")
+            val meta = audioMeta[key]
+            if (meta?.callInputRequested == true) startMicrophone(AudioStreamId(key.type, key.audioType), meta)
+        }
         val pending = pendingIapTunnels.remove(session) ?: return
         val attached = try {
-            pending.handler(pending.bridge)
+            pending.handler(session, pending.bridge)
         } catch (error: Throwable) {
             Log.w(TAG, "iAP tunnel relay attachment failed", error)
             false
@@ -408,6 +441,16 @@ class CarPlayMediaEngine(
         return linkedMapOf("streams" to streams)
     }
 
+    private fun stopAudio(key: StreamKey) {
+        val id = AudioStreamId(key.type, key.audioType)
+        val meta = audioMeta.remove(key)
+        streams.remove(key)?.close()
+        audioCaptures.remove(key)?.close()
+        if (meta?.microphoneStarted == true) sink.onMicrophoneStopped(id)
+        sink.onAudioStopped(id)
+    }
+
+    @Synchronized
     override fun onTeardown(session: AirPlaySession, type: Int) {
         if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
         if (type == BufferedAudioStream.STREAM_TYPE) {
@@ -417,16 +460,12 @@ class CarPlayMediaEngine(
         // TEARDOWN carries only the stream type; release every audioType variant of it.
         val tornDown = streams.keys.filter { it.session === session && it.type == type }
         tornDown.forEach { key ->
-            val streamId = AudioStreamId(key.type, key.audioType)
-            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
-            audioMeta.remove(key)
-            audioCaptures.remove(key)?.close()
-            sink.onAudioStopped(streamId)
-            streams.remove(key)?.close()
+            if (audioMeta.containsKey(key)) stopAudio(key) else streams.remove(key)?.close()
         }
         if (isScreenStreamType(type)) sink.onScreenStreamActive(type, false)
     }
 
+    @Synchronized
     override fun onSessionClosed(session: AirPlaySession) {
         clearPendingIapTunnel(session)
         retireBuffered(session)
@@ -435,11 +474,9 @@ class CarPlayMediaEngine(
         sessionStreams
             .filter { isScreenStreamType(it.type) }
             .forEach { sink.onScreenStreamActive(it.type, false) }
-        sessionStreams.forEach { streams.remove(it)?.close() }
-        audioMeta.clear()
-        pendingMicrophone.clear()
-        audioCaptures.values.forEach(AudioPacketCapture::close)
-        audioCaptures.clear()
+        sessionStreams.forEach { key ->
+            if (audioMeta.containsKey(key)) stopAudio(key) else streams.remove(key)?.close()
+        }
     }
 
     private fun replacePendingIapTunnel(session: AirPlaySession, next: PendingIapTunnel) {

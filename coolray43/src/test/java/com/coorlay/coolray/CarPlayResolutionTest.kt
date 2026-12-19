@@ -1,12 +1,46 @@
 package com.coorlay.coolray
 
+import com.coorlay.airplay.AirPlayConfig
+import com.coorlay.airplay.AirPlayInfoPlist
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarPlayResolutionTest {
     @Test fun factoryScreenRetainsItsWorkingCanvas() {
-        assertEquals(CarPlayResolution.Size(1920, 640), CarPlayResolution.select(1920, 640).video)
+        val selected = CarPlayResolution.select(1920, 640)
+        assertEquals(CarPlayResolution.Size(1920, 640), selected.video)
+        assertEquals(60, selected.fps)
+        assertFalse(selected.fullscreen)
     }
+
+    @Test fun fullscreenRequestsThePhysicalDisplayAndKeepsTheWindowAspectSafe() {
+        val physical = CarPlayResolution.Size(1920, 720)
+        val selected = CarPlayResolution.select(1920, 640, fullDisplay = physical)
+        assertTrue(selected.fullscreen)
+        assertEquals(physical, selected.video)
+        assertEquals(60, selected.fps)
+        assertEquals(physical, CarPlayResolution.fit(physical, selected.video))
+        assertEquals(CarPlayResolution.Size(1706, 639), CarPlayResolution.fit(selected.viewport, selected.video))
+        assertTrue(selected.diagnostic().contains("fullscreen=true"))
+        assertTrue(selected.diagnostic().endsWith("fps=60"))
+    }
+    @Test fun phoneSeesSixtyFpsForWiredAndWirelessInEveryScreenMode() {
+        for (wireless in listOf(false, true)) {
+            for (canvas in listOf(CarPlayResolution.select(1920, 640),
+                CarPlayResolution.select(1920, 640, fullDisplay = CarPlayResolution.Size(1920, 720)),
+                CarPlayResolution.select(0, 0), CarPlayResolution.select(1280, 720, reduced = true))) {
+                val info = AirPlayInfoPlist.build(AirPlayConfig(
+                    "Coolray", "02:00:00:00:00:02", "02:00:00:00:00:02", "220.68",
+                    canvas.airPlayDisplay, hevc = false, microphone = true,
+                    mainBufferedAudio = wireless, opusAudio = wireless))
+                val display = (info["displays"] as List<*>).single() as Map<*, *>
+                assertEquals(60, display["maxFPS"])
+                assertEquals(canvas.video.width, display["widthPixels"])
+                assertEquals(canvas.video.height, display["heightPixels"])
+            }
+        }
+    }
+
     @Test fun commonScreensUseTheirOwnPixelDimensions() {
         for ((width, height) in listOf(800 to 480, 1024 to 600, 1280 to 720, 1920 to 1080)) {
             val selected = CarPlayResolution.select(width, height)

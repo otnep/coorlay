@@ -11,8 +11,7 @@ import java.io.File
 
 /**
  * Hidden check whether Wi-Fi Direct works on this head unit, shown next to the «Wi-Fi Direct» switch and needed for
- * automatic wireless attempts. Since 2026-10-13 the switch itself picks the mode (on by default); nothing is switched
- * automatically any more.
+ * automatic Wi-Fi Direct attempts. Hotspot mode must leave the Wi-Fi radio alone.
  *
  * The stock Coolray firmware cannot enable P2P (p2p_supplicant.conf, see [WifiP2pGroupManager]); the coorlay root
  * script fixes it and leaves [ROOT_MARKER]. Evidence: a group was created before, or Android reported P2P enabled
@@ -51,6 +50,7 @@ internal object WifiDirectReadiness {
 
     /** Without the root marker only the Coolray is probed: on another head unit the hotspot is never switched off. */
     fun needsProbe(context: Context, prefs: SharedPreferences): Boolean {
+        if (hotspotMode(prefs)) return false
         val marker = marker()
         if (marker == null && !isCoolray()) return false
         return context.packageManager.hasSystemFeature("android.hardware.wifi.direct") && !ready(context, prefs) &&

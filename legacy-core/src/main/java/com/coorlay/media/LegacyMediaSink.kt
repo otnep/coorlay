@@ -22,7 +22,8 @@ class AndroidMediaSink(context: Context, private val width: Int = 1920, private 
     private val report: (String) -> Unit = {}, private val onVideoActive: () -> Unit = {},
     onMusicFocusLost: () -> Unit = {}, onMusicFocusRegained: () -> Unit = {},
     /** Smooth video: show main-screen frames at the iPhone's frame times plus a self-adjusting delay. */
-    private val smoothVideo: Boolean = false) : MediaSink, Closeable {
+    private val smoothVideo: Boolean = false,
+    private val callEchoEnabled: () -> Boolean = { false }) : MediaSink, Closeable {
     private val video = ConcurrentHashMap<Int, LegacyVideoDecoder>()
     private val audio = ConcurrentHashMap<AudioStreamId, LegacyAudioRenderer>()
     private val microphones = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
@@ -58,20 +59,33 @@ class AndroidMediaSink(context: Context, private val width: Int = 1920, private 
     override fun onScreenStreamActive(type: Int, active: Boolean) {
         if (!active) video.remove(type)?.close()
     }
+    private fun newCall(audioType: String): CallPlayback? {
+        if (audioType != "telephony") return null
+        val enabled = callEchoEnabled()
+        report("CALL residual echo requested=$enabled")
+        return CallPlayback(echo = if (enabled) CallEcho.create(report) else null)
+    }
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) = synchronized(audio) {
         audio.remove(id)?.close()
-        audio[id] = LegacyAudioRenderer(format, firstSample, focus, report)
+        val call = microphones[id]?.call ?: newCall(format.audioType)
+        audio[id] = LegacyAudioRenderer(format, firstSample, focus, report, call)
         audioEverStarted = true
     }
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
         audio[id]?.packet(rtp, sample)
     }
-    override fun onAudioStopped(id: AudioStreamId) { audio.remove(id)?.close() }
-    override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
-        val mic = MicrophoneUplink(config, report)
+    override fun onAudioStopped(id: AudioStreamId) {
+        synchronized(audio) {
+            onMicrophoneStopped(id)
+            audio.remove(id)?.close()
+        }
+    }
+    override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) = synchronized(audio) {
+        val playback = audio[id]
+        if (playback == null && config.audioType != "telephony") return
+        val mic = MicrophoneUplink(config, report, playback?.call ?: newCall(config.audioType))
         microphones.put(id, mic)?.close()
-        if (mic.start()) report("Microphone: ${mic.status}")
-        else { microphones.remove(id)?.close(); report("Microphone unavailable: ${mic.status}") }
+        mic.start()
     }
     override fun onMicrophoneStopped(id: AudioStreamId) { microphones.remove(id)?.close() }
     /** True when CarPlay music had yielded to another source and now owns the speakers again. */
@@ -85,14 +99,16 @@ class AndroidMediaSink(context: Context, private val width: Int = 1920, private 
         private set
     override fun close() {
         video.values.forEach { it.close() }; video.clear()
-        audio.values.forEach { it.close() }; audio.clear()
-        microphones.values.forEach { it.close() }; microphones.clear()
+        synchronized(audio) {
+            microphones.values.forEach { it.close() }; microphones.clear()
+            audio.values.forEach { it.close() }; audio.clear()
+        }
         diagnostics.clear(); recovery.clear()
         focus.close()
     }
     private companion object {
         const val MAIN_SCREEN_TYPE = 110
-        /** DiPlay's start: three frame intervals plus 40 ms, 140 ms at the 30 fps this head unit asks for. */
+        /** Keep the existing startup margin for slower streams even when advertising up to 60 fps. */
         const val INITIAL_PACING_DELAY_NS = 140_000_000L
     }
 }
@@ -534,8 +550,10 @@ internal fun writeAdtsHeader(target: ByteArray, accessUnitSize: Int, sampleRate:
 }
 
 private class LegacyAudioRenderer(private val format: AudioFormat, private val firstSample: Int,
-    private val focus: LegacyAudioFocus, private val report: (String) -> Unit) : Closeable {
+    private val focus: LegacyAudioFocus, private val report: (String) -> Unit, val call: CallPlayback?) : Closeable {
     private val packets = LinkedBlockingQueue<Pair<ByteArray, Int>>(192)
+    // The i.MX audio HAL needs an active output when the call microphone opens its echo reference.
+    private val callPlaybackReady = call?.ready
     /** Music streams yield to other sources; prompts, Siri and calls keep playing. */
     private val music = format.payloadType == 102 || format.audioType == "media"
     @Volatile private var running = true
@@ -555,7 +573,11 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
     /** Music and Opus voice pause and rebuild their reserve when the track runs dry instead of crackling. */
     private val rebuffering = aac || format.codec == AudioCodecKind.OPUS
     private val stepMs = if (aac) MUSIC_STEP_MS else VOICE_STEP_MS
-    private val maxMs = if (aac) MUSIC_MAX_MS else VOICE_MAX_MS
+    private val maxMs = when {
+        callPlaybackReady != null -> CALL_MAX_MS
+        aac -> MUSIC_MAX_MS
+        else -> VOICE_MAX_MS
+    }
     /**
      * Siri's reply comes much quieter than music and the car adds no voice gain of its own (user, 2026-10-18);
      * so does the other party in a call (user, 2026-10-21). Both play on the music volume, not the stock
@@ -576,8 +598,8 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
         aac -> MUSIC_START_MS
         format.codec == AudioCodecKind.OPUS && rate == 48_000 -> OPUS_48K_PREBUFFER_MS
         else -> PREBUFFER_MS
-    }
-    private fun bytesFor(ms: Int) = rate * format.channels * 2 * ms / 1000
+    }.coerceAtMost(maxMs)
+    private fun bytesFor(ms: Int) = (rate * ms / 1000) * format.channels * 2
     private var prebufferBytes = bytesFor(targetMs)
     private var framesWritten = 0L
     /** When the music track ran dry (0 = not dry); a packet soon after means a gap, not a pause. */
@@ -642,15 +664,18 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
         statsSquares += squares; statsSamples += length / 2; statsPeak = peak
     }
     private fun run() {
+        val startedNs = System.nanoTime()
         report(StreamThreadPriority.audio())
         try {
             val channels = if (format.channels == 1) PcmFormat.CHANNEL_OUT_MONO else PcmFormat.CHANNEL_OUT_STEREO
             val minimum = AudioTrack.getMinBufferSize(rate, channels, PcmFormat.ENCODING_PCM_16BIT)
             require(minimum > 0) { "Unsupported audio sample rate" }
-            // The buffer stays 200 ms above the prebuffer (music: its largest target), so writes before play()
-            // never block.
+            // Legacy AudioFlinger can wait for the full requested capacity before consuming PCM.
+            // A 700 ms voice track then misses the call microphone's 500 ms startup window.
+            val bufferBytes = if (callPlaybackReady != null) maxOf(minimum, bytesFor(maxMs))
+                else maxOf(minimum * 2, bytesFor((if (rebuffering) maxMs else targetMs) + 200))
             val audio = AudioTrack(AudioManager.STREAM_MUSIC, rate, channels, PcmFormat.ENCODING_PCM_16BIT,
-                maxOf(minimum * 2, bytesFor((if (rebuffering) maxMs else targetMs) + 200)), AudioTrack.MODE_STREAM)
+                bufferBytes, AudioTrack.MODE_STREAM)
             track = audio
             check(audio.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack did not initialize" }
             focus.acquire(audio, music)
@@ -666,8 +691,10 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
                 inputs = decoder.inputBuffers; outputs = decoder.outputBuffers
             }
             if (format.codec == AudioCodecKind.OPUS) opus = SoftwareOpusDecoder(rate, format.channels)
+            val callBuffer = if (callPlaybackReady == null) "" else
+                " trackRequestBytes=$bufferBytes trackMinBytes=$minimum"
             report("Audio ${format.audioType}: ${format.codec}${opus?.let { " (${it.backend})" } ?: ""}, " +
-                "$rate Hz, ${format.channels} channels, prebuffer=${targetMs}ms")
+                "$rate Hz, ${format.channels} channels, prebuffer=${targetMs}ms$callBuffer")
             while (running) {
                 val packet = packets.poll(10, TimeUnit.MILLISECONDS)
                 val now = System.nanoTime()
@@ -684,6 +711,11 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
                 }
                 // A short chime or the end of a prompt: play what is there instead of waiting for more.
                 else if (!playing && pendingBytes > 0 && now - lastTakenNs > (if (aac) MUSIC_IDLE_START_NS else IDLE_START_NS)) startPlayback()
+                if (playing && callPlaybackReady != null && callPlaybackReady.count != 0L &&
+                    audio.playbackHeadPosition != 0) {
+                    callPlaybackReady.countDown()
+                    report("CALL playback head advanced after ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)}ms")
+                }
                 if (rebuffering && playing) checkDry(now)
                 if (packet != null && packet.first.size > RTP_HEADER) {
                     // The payload is used in place after the 12-byte RTP header.
@@ -770,16 +802,21 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
         val end = start + length
         var offset = start
         while (running && offset < end) {
-            val count = track?.write(bytes, offset, end - offset) ?: return
+            // A packet can span the preroll boundary. Start draining the track before submitting
+            // the rest, including after a rebuffer whose target equals the track capacity.
+            val size = if (callPlaybackReady != null && !playing) minOf(end - offset, prebufferBytes - pendingBytes)
+                else end - offset
+            val count = track?.write(bytes, offset, size) ?: return
             if (count <= 0) return
+            call?.echo?.render(bytes, offset, count, rate, format.channels)
             offset += count
+            if (!playing) {
+                pendingBytes += count
+                if (pendingBytes >= prebufferBytes) startPlayback()
+            }
         }
         statsMaxWriteNs = maxOf(statsMaxWriteNs, System.nanoTime() - started)
         framesWritten += (offset - start) / (2 * format.channels)
-        if (!playing) {
-            pendingBytes += length
-            if (pendingBytes >= prebufferBytes) startPlayback()
-        }
     }
     /** Music and Opus voice: a track with nothing left is paused until the reserve has built up again. */
     private fun checkDry(now: Long) {
@@ -791,7 +828,7 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
     }
     private fun startPlayback() {
         val audio = track ?: return
-        runCatching { audio.play() }
+        audio.play()
         playing = true
     }
     override fun close() {
@@ -816,6 +853,7 @@ private class LegacyAudioRenderer(private val format: AudioFormat, private val f
         /** Opus voice reserve: step after each dry track that was a gap, and ceiling. */
         const val VOICE_STEP_MS = 100
         const val VOICE_MAX_MS = 500
+        const val CALL_MAX_MS = 200
         /** Music starts with less than its reserve only after this long without a packet. */
         const val MUSIC_IDLE_START_NS = 1_000_000_000L
         /** A packet within this time after the track ran dry: a gap in arrival, not the iPhone pausing. */
